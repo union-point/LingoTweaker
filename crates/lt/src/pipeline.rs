@@ -5431,6 +5431,9 @@ impl Pipeline {
         };
 
         let mut grammar = Grammar::load_file(data_dir.grammar_path(Lang::Ru))?;
+        if spelling.is_some() {
+            crate::ru::prepare(&mut grammar);
+        }
         if data_dir.style_path(Lang::Ru).lt_exists() {
             let style = Grammar::load_file(data_dir.style_path(Lang::Ru))?;
             grammar.rules.extend(style.rules);
@@ -14320,41 +14323,38 @@ impl Pipeline {
                 &mut seen,
             );
             if let Some(russian) = &self.russian {
-                if let Some(spelling) = &russian.spelling {
-                    append_active(
-                        &mut matches,
+                for (id, active_by_default, rule) in [
+                    (
+                        crate::ru::spelling::RULE_ID,
+                        true,
+                        russian.spelling.as_ref().map(|s| &s.base),
+                    ),
+                    (
+                        crate::ru::spelling::YO_RULE_ID,
+                        false,
+                        russian.spelling_yo.as_deref(),
+                    ),
+                ] {
+                    if let Some(rule) = rule.filter(|_| {
                         builtin_active(
-                            crate::ru::spelling::RULE_ID,
+                            id,
                             "TYPOS",
+                            active_by_default,
+                            false,
+                            options,
+                            enabled_rules,
+                            disabled_rules,
+                            disabled_categories,
+                            enabled_categories,
+                        )
+                    }) {
+                        append_active(
+                            &mut matches,
                             true,
-                            false,
-                            options,
-                            enabled_rules,
-                            disabled_rules,
-                            disabled_categories,
-                            enabled_categories,
-                        ),
-                        spelling.check_sentence(&analyzed.tokens, start),
-                        &mut seen,
-                    );
-                }
-                if let Some(spelling_yo) = &russian.spelling_yo {
-                    append_active(
-                        &mut matches,
-                        builtin_active(
-                            crate::ru::spelling::YO_RULE_ID,
-                            "TYPOS",
-                            false,
-                            false,
-                            options,
-                            enabled_rules,
-                            disabled_rules,
-                            disabled_categories,
-                            enabled_categories,
-                        ),
-                        spelling_yo.check_sentence(&analyzed.tokens, start),
-                        &mut seen,
-                    );
+                            rule.check_sentence(&analyzed.tokens, start),
+                            &mut seen,
+                        );
+                    }
                 }
                 // `RussianCompoundRule` (14)
                 append_active(
@@ -15822,6 +15822,24 @@ impl Pipeline {
                     matches.push(m);
                 }
             }
+        }
+        if let Some(ru) = &self.russian {
+            // Extending a spelling match to its unflagged modifier also
+            // needs grammar enabled. Do not bypass a user's rule exclusions.
+            let phrase_enabled = !options.enabled_only
+                && !disabled_categories.contains("GRAMMAR")
+                && !disabled_rules.iter().any(|id| {
+                    id.starts_with("PREP_")
+                        || id.starts_with("Unify_Adj_NN")
+                        || *id == "Soglasovanie_ADJ_NN"
+                });
+            ru.correct(
+                &token_refs,
+                sentence_text,
+                start,
+                &mut matches,
+                phrase_enabled,
+            );
         }
         (matches, repeating)
     }

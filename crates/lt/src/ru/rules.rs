@@ -233,7 +233,28 @@ impl RussianVerbConjugationRule {
             {
                 continue;
             }
-            if let Some(verb_caps) = fut_real_verb_re().captures(next_pos) {
+            // A singular short participle can precede a finite verb in
+            // the dictionary. It cannot license a plural subject. Only
+            // admit this tentative match when every reading conflicts.
+            // Contextual correction still has to verify a unique repair.
+            if pronoun.0 == "PL"
+                && next_pos.starts_with("PT_Short:")
+                && next.chunk_tags.iter().any(|t| t.ends_with("-VP"))
+                && next.readings.iter().any(|r| {
+                    r.pos_tag
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("VB:Real:"))
+                })
+                && next.readings.iter().all(|r| {
+                    r.pos_tag.as_deref().is_some_and(|p| {
+                        (p.starts_with("PT_Short:")
+                            && matches!(p.rsplit(':').next(), Some("Masc" | "Fem" | "Neut")))
+                            || (p.starts_with("VB:Real:") && p.contains(":Sin:"))
+                    })
+                })
+            {
+                rule_matches.push(verb_match(current, next, sentence_offset));
+            } else if let Some(verb_caps) = fut_real_verb_re().captures(next_pos) {
                 let verb = (verb_caps[4].to_string(), verb_caps[5].to_string());
                 if present_or_future_wrong((&pronoun.0, &pronoun.1), (&verb.0, &verb.1)) {
                     rule_matches.push(verb_match(current, next, sentence_offset));

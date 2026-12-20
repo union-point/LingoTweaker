@@ -10,6 +10,8 @@ use std::sync::Arc;
 use lt_core::{AnalyzedSentence, AnalyzedToken, AnalyzedTokenReadings};
 use lt_pattern::Synthesizer;
 
+mod correction;
+pub(crate) use correction::prepare;
 pub mod filters;
 pub mod priorities;
 pub mod rules;
@@ -180,3 +182,6 @@ pub fn analyze_russian_sentence(russian: &RussianPipeline, text: &str) -> Analyz
         pre_disambig_detached: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod probe;

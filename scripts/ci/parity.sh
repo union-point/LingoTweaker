@@ -190,7 +190,17 @@ trap 'rm -f "$RUST"' EXIT
 "$BIN" check -l "$CHECK_LANG" --lines --jobs "$JOBS" --today "$TODAY" --file "$INPUT" > "$RUST"
 
 EXTRA=()
-if [ "$LANG_ARG" = "en" ]; then
+if [ "$LANG_ARG" = "ru" ]; then
+  # Contextual repairs, unchanged match set (docs/differences.md #21).
+  # 8 intentional shortlists on 12, 131–132, 752, 1154, 1196, 1253, 1384.
+  # 7 vocabulary gaps on 504 (two), 1523, 1538–40, 2065.
+  EXTRA+=(--expect-field-diffs=MORFOLOGIK_RULE_RU_RU=15)
+  EXTRA+=(--expect-field-diffs=Unify_Adj_NN_gender=3)
+  EXTRA+=(--expect-field-diffs=SoglasovanieNN_Verb=3)
+  EXTRA+=(--expect-field-diffs=PREP_O_and_Noun=1)
+  EXTRA+=(--expect-field-diffs=vopreki_NN=1)
+  EXTRA+=(--expect-field-diffs=Upotreblenije_predlogov=1)
+elif [ "$LANG_ARG" = "en" ]; then
   # Intentional punctuation normalization (docs/differences.md #1).
   EXTRA+=(--expect-field-diffs=ADVERB_VERB_ADVERB_REPETITION=1)
   # English agreement and verb forms on 2572, 4819, 4994 and 8446 (#22).

@@ -132,7 +132,7 @@ fn uppercase_sentence_start_uses_russian_message() {
 /// `scripts/oracle/ru/probe-speller.sh каждя` — Java probe
 /// `M каждя 0-5:Возможно найдена орфографическая ошибка.:дождя|кадя|каждая|вождя|ка ждя`.
 #[test]
-fn speller_matches_java_for_kazhdya() {
+fn speller_prioritizes_common_single_edits_for_kazhdya() {
     let _guard = engine_guard();
     let matches = one("каждя", "MORFOLOGIK_RULE_RU_RU");
     if matches.is_empty() {
@@ -150,7 +150,47 @@ fn speller_matches_java_for_kazhdya() {
         .iter()
         .map(|s| s.value.as_str())
         .collect();
-    assert_eq!(suggestions, ["дождя", "кадя", "каждая", "вождя", "ка ждя"]);
+    assert_eq!(suggestions[0], "каждая");
+    assert!(suggestions.contains(&"дождя"));
+}
+
+#[test]
+fn speller_shortlists_russian_repairs() {
+    let _guard = engine_guard();
+    let Some(ru) = engine_with_rules(&["MORFOLOGIK_RULE_RU_RU"]) else {
+        return;
+    };
+    for (text, typo, expected) in [
+        ("в ненешном варианте иногда плохо.", "ненешном", "нынешнем"),
+        ("🙂 В нинешном году.", "нинешном", "нынешнем"),
+        ("В севодняшном выпуске.", "севодняшном", "сегодняшнем"),
+        ("Он жывет здесь.", "жывет", "живет"),
+        ("Я пью малако.", "малако", "молоко"),
+        ("Я сдесь.", "сдесь", "здесь"),
+        ("Это ашибка.", "ашибка", "ошибка"),
+        ("Я незнаю.", "незнаю", "не знаю"),
+        ("Покрайнеймере так.", "Покрайнеймере", "По крайней мере"),
+        ("Это патамушта холодно.", "патамушта", "потому что"),
+    ] {
+        let result = ru.check(text).unwrap();
+        let m = result
+            .matches
+            .iter()
+            .find(|m| &text[m.range.start..m.range.end] == typo)
+            .unwrap_or_else(|| panic!("{text}: {:?}", result.matches));
+        assert!(m.suggestions.len() <= 5);
+        assert_eq!(
+            m.suggestions[0].value, expected,
+            "{text}: {:?}",
+            m.suggestions
+        );
+        assert_eq!(
+            m.suggestions.iter().filter(|s| s.value == expected).count(),
+            1
+        );
+        let control = text.replace(typo, expected);
+        assert!(ru.check(&control).unwrap().matches.is_empty(), "{control}");
+    }
 }
 
 /// `RUSSIAN_LETTERS.ignoreToken`: a token with anything but Russian
@@ -288,6 +328,16 @@ fn synthesizer_matches_java() {
         plain("красивый", "ADJ:Posit:Masc:V"),
         ["красивый", "красивого"]
     );
+    // Reusing a grammar tag expression must never reuse its lemma.
+    for (lemma, expected) in [("стол", "столу"), ("окно", "окну"), ("стол", "столу")]
+    {
+        let seed = lt::AnalyzedToken::new(lemma, Some(lemma.to_owned()), None);
+        assert_eq!(
+            synth.synthesize(&seed, "NN:Inanim:.*:Sin:D", true),
+            [expected]
+        );
+        assert!(synth.synthesize(&seed, "[", true).is_empty());
+    }
 }
 
 // Filter probes (`scripts/oracle/ru/probe-rule.sh`), Java UTF-16 offsets.

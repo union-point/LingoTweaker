@@ -839,6 +839,51 @@ The native detector reports no decision and v2 falls back to English.
 Coverage varies with word list availability and with the model's ability to
 distinguish related languages. See `crates/lt/assets/README.md`.
 
+## 21. Russian contextual suggestions
+
+The 2,457-line corpus has the same 1,060 matches, rule IDs and spans.
+Rust uses tagged forms, agreement and literal edit cost before shortening
+spelling lists to at most five. It can also supply verified replacements
+for active grammar warnings. The experimental Ё speller is unchanged.
+
+The parity gate pins 15 spelling differences, eight deliberate changes
+and seven unresolved vocabulary cases.
+
+**Intentional, Rust more correct.** On lines 131–132 Rust moves
+`рассчитана` from seventh to first. On 1154, 1196 and 1253 it retains
+`иностранцам` first and replaces a dubious split with inflected alternatives.
+On 1384 it prefers `Слеза` to a surname. On 12 it keeps the warning for
+the date abbreviation without guessing a word. On 752 only the standalone
+form remains for the fragment ending in a hyphen. Neither of the last two
+edits reconstructs a complete date or a suspended compound.
+
+**Residue to fix.** The two ethnonyms on 504, the name on
+1523, technical usage on 1538–1539, quoted company name on 1540 and
+historical ships on 2065 still trigger spelling warnings in both engines.
+Shortlisting changes the order or drops alternatives such as `Левенбуку`.
+On 2065 Rust preserves lowercase. The replacement nouns in these examples
+are unreliable.
+
+**Intentional, Rust more correct.** The nine grammar differences consist
+of adjective agreement on 1207, 1210 and 1214, past-tense agreement on
+1357, 1363 and 1365 and `о ярмарке` on
+1925 where Java offers no fix. On 2130 Rust keeps singular `Благодаря
+поездке` and drops the plural alternative. On 2338 it keeps the conjugation
+in `описывает` when removing a redundant preposition. The last two messages
+also show the revised suggestions.
+
+Outside the pinned corpus, verified initial prepositions and unambiguous
+agreement errors can produce additional matches. A greeting before a
+question such as `Привет, как дела?` no longer gets conflicting comma advice.
+When two corrections require each other, a single spelling replacement
+can include the preceding adjective if its agreement rule is active.
+
+```sh
+target/release/lt-cli check -l ru 'В ненешном варианте.'
+target/release/lt-cli check -l ru 'Эта линия расчитана на напряжение 220 кВт.'
+bash scripts/ci/parity.sh ru
+```
+
 ## 22. English contextual spelling
 
 **Intentional, Rust more correct.** Rust preserves all 14,041 match locations in
