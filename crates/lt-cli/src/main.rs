@@ -370,9 +370,7 @@ fn cmd_check(
                                 break;
                             }
                             let (lineno, line) = items[i];
-                            if let Ok(s) = render(lineno, line) {
-                                local.push((i, s));
-                            }
+                            local.push((i, render(lineno, line)));
                         }
                         results.lock().unwrap().extend(local);
                     });
@@ -380,8 +378,8 @@ fn cmd_check(
             });
             let mut all = results.into_inner().unwrap();
             all.sort_by_key(|(i, _)| *i);
-            for (_, s) in all {
-                print!("{s}");
+            for (_, result) in all {
+                print!("{}", result?);
             }
         } else {
             for (lineno, line) in items {
@@ -468,9 +466,9 @@ fn cmd_analyze(
             continue;
         }
         if raw {
-            sentences.extend(engine.analyze_raw(line));
+            sentences.extend(engine.try_analyze_raw(line)?);
         } else {
-            sentences.extend(engine.analyze(line));
+            sentences.extend(engine.try_analyze(line)?);
         }
     }
     for (si, sentence) in sentences.iter().enumerate() {
