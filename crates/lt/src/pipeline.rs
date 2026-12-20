@@ -5422,14 +5422,6 @@ impl Pipeline {
                 None
             }
         };
-        let spelling_yo = match crate::ru::spelling::load_yo(data_dir.path()) {
-            Ok(rule) => Some(Arc::new(rule)),
-            Err(err) => {
-                eprintln!("[ru] yo spelling rule disabled: {err}");
-                None
-            }
-        };
-
         let mut grammar = Grammar::load_file(data_dir.grammar_path(Lang::Ru))?;
         if spelling.is_some() {
             crate::ru::prepare(&mut grammar);
@@ -5446,7 +5438,7 @@ impl Pipeline {
         // `RussianPartialPosTagFilter` calls the language's default
         // disambiguator; the pipeline (and thus the disambiguator) is created
         // after the registry, so it is published through this slot.
-        let pipeline_slot: Arc<std::sync::OnceLock<Arc<crate::ru::RussianPipeline>>> =
+        let pipeline_slot: Arc<std::sync::OnceLock<std::sync::Weak<crate::ru::RussianPipeline>>> =
             Arc::new(std::sync::OnceLock::new());
         let filter_env = Arc::new(crate::ru::filters::RuFilterEnv {
             tagger: Arc::clone(&tagger),
@@ -5488,10 +5480,11 @@ impl Pipeline {
             disambiguator,
             post_chunker,
             spelling,
-            spelling_yo,
+            spelling_yo: std::sync::OnceLock::new(),
+            data_dir: data_dir.path().to_path_buf(),
             rules,
         });
-        let _ = pipeline_slot.set(Arc::clone(&russian));
+        let _ = pipeline_slot.set(Arc::downgrade(&russian));
         Ok(Self {
             lang: Lang::Ru,
             unify_config,
@@ -10228,7 +10221,7 @@ impl Pipeline {
                         .extend(russian.rules.word_coherency.check(&analyzed_sentences));
                 }
                 if builtin_active(
-                    russian.rules.word_root_repeat.rule_id(),
+                    crate::word_coherency::RU_ROOT_RULE_ID,
                     "MISC",
                     false,
                     false,
@@ -10239,7 +10232,7 @@ impl Pipeline {
                     &enabled_categories,
                 ) {
                     text_level_matches
-                        .extend(russian.rules.word_root_repeat.check(&analyzed_sentences));
+                        .extend(russian.word_root_repeat().check(&analyzed_sentences));
                 }
             }
         }
@@ -14323,31 +14316,29 @@ impl Pipeline {
                 &mut seen,
             );
             if let Some(russian) = &self.russian {
-                for (id, active_by_default, rule) in [
-                    (
-                        crate::ru::spelling::RULE_ID,
-                        true,
-                        russian.spelling.as_ref().map(|s| &s.base),
-                    ),
-                    (
-                        crate::ru::spelling::YO_RULE_ID,
-                        false,
-                        russian.spelling_yo.as_deref(),
-                    ),
+                for (id, active_by_default) in [
+                    (crate::ru::spelling::RULE_ID, true),
+                    (crate::ru::spelling::YO_RULE_ID, false),
                 ] {
-                    if let Some(rule) = rule.filter(|_| {
-                        builtin_active(
-                            id,
-                            "TYPOS",
-                            active_by_default,
-                            false,
-                            options,
-                            enabled_rules,
-                            disabled_rules,
-                            disabled_categories,
-                            enabled_categories,
-                        )
-                    }) {
+                    if !builtin_active(
+                        id,
+                        "TYPOS",
+                        active_by_default,
+                        false,
+                        options,
+                        enabled_rules,
+                        disabled_rules,
+                        disabled_categories,
+                        enabled_categories,
+                    ) {
+                        continue;
+                    }
+                    let rule = if active_by_default {
+                        russian.spelling.as_ref().map(|s| &s.base)
+                    } else {
+                        russian.spelling_yo()
+                    };
+                    if let Some(rule) = rule {
                         append_active(
                             &mut matches,
                             true,

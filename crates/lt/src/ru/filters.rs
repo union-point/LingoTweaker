@@ -19,7 +19,7 @@ pub struct RuFilterEnv {
     pub today: Ymd,
     /// Filled after the pipeline (and thus the XML disambiguator) exists;
     /// `RussianPartialPosTagFilter` calls the language's default disambiguator.
-    pub pipeline: Arc<OnceLock<Arc<RussianPipeline>>>,
+    pub pipeline: Arc<OnceLock<std::sync::Weak<RussianPipeline>>>,
 }
 
 fn required<'a>(ctx: &'a FilterContext, key: &str) -> Option<&'a String> {
@@ -628,7 +628,7 @@ impl PartialPosTagFilter {
         if !self.disambiguate {
             return tokens;
         }
-        let Some(pipeline) = self.env.pipeline.get() else {
+        let Some(pipeline) = self.env.pipeline.get().and_then(std::sync::Weak::upgrade) else {
             return tokens;
         };
         let mut sentence = AnalyzedSentence {

@@ -36,12 +36,35 @@ pub struct RussianPipeline {
     pub spelling: Option<Arc<crate::ru::spelling::RussianSpellingRule>>,
     /// `MorfologikRussianYOSpellerRule` (`MORFOLOGIK_RULE_RU_RU_YO`, default
     /// off).
-    pub spelling_yo: Option<Arc<crate::ru::spelling::RussianYOSpellingRule>>,
+    pub spelling_yo: std::sync::OnceLock<Option<spelling::RussianYOSpellingRule>>,
+    pub(crate) data_dir: std::path::PathBuf,
     /// The remaining `getRelevantRules` Java rule classes.
     pub rules: crate::ru::rules::RussianRules,
 }
 
 impl RussianPipeline {
+    // Options can be changed per request. Keep the default-off dictionaries
+    // out of the engine until the first request enabling each one.
+    pub(crate) fn spelling_yo(&self) -> Option<&spelling::RussianYOSpellingRule> {
+        self.spelling_yo
+            .get_or_init(
+                || match spelling::load_yo(&self.data_dir, self.spelling.as_deref()) {
+                    Ok(rule) => Some(rule),
+                    Err(err) => {
+                        eprintln!("[ru] yo spelling rule disabled: {err}");
+                        None
+                    }
+                },
+            )
+            .as_ref()
+    }
+
+    pub(crate) fn word_root_repeat(&self) -> &crate::word_coherency::WordCoherencyRule {
+        self.rules
+            .word_root_repeat
+            .get_or_init(|| rules::word_root_repeat_instance(&self.data_dir))
+    }
+
     /// `RussianHybridDisambiguator.disambiguate`: the multiword chunker first,
     /// then the XML disambiguator (used by `RussianPartialPosTagFilter`, which
     /// calls the language's default disambiguator without the
@@ -185,3 +208,43 @@ pub fn analyze_russian_sentence(russian: &RussianPipeline, text: &str) -> Analyz
 
 #[cfg(test)]
 mod probe;
+
+#[cfg(test)]
+mod tests {
+    use crate::{DataDir, EngineOptions, Pipeline};
+
+    #[test]
+    fn default_off_dictionaries_can_be_enabled_after_first_check() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !lt_data::fs::exists(path.join("ru/hunspell/ru_RU_yo.dict")) {
+            return;
+        }
+        let pipeline = Pipeline::new_russian(&DataDir::new(path), None, &[], None).unwrap();
+        let ru = pipeline.russian.as_ref().unwrap();
+        pipeline
+            .check("Зимой идёт снег.", &EngineOptions::default())
+            .unwrap();
+        assert!(ru.spelling_yo.get().is_none());
+        assert!(ru.rules.word_root_repeat.get().is_none());
+        let options = EngineOptions {
+            enabled_rules: vec![
+                super::spelling::YO_RULE_ID.into(),
+                crate::word_coherency::RU_ROOT_RULE_ID.into(),
+            ],
+            enabled_only: true,
+            ..Default::default()
+        };
+        let result = pipeline.check("елка", &options).unwrap();
+        assert!(ru.rules.word_root_repeat.get().is_some());
+        let correction = result
+            .matches
+            .iter()
+            .find(|m| m.rule_id == super::spelling::YO_RULE_ID)
+            .unwrap();
+        assert_eq!(correction.suggestions[0].value, "ёлка");
+        assert!(pipeline.check("ёлка", &options).unwrap().matches.is_empty());
+        let weak = std::sync::Arc::downgrade(ru);
+        drop(pipeline);
+        assert!(weak.upgrade().is_none());
+    }
+}

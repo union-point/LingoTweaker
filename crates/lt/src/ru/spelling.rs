@@ -74,8 +74,11 @@ pub fn load(data_dir: &Path) -> Result<RussianSpellingRule> {
     })
 }
 
-pub fn load_yo(data_dir: &Path) -> Result<RussianYOSpellingRule> {
-    MorfologikSpellingRule::load(
+pub(crate) fn load_yo(
+    data_dir: &Path,
+    shared: Option<&RussianSpellingRule>,
+) -> Result<RussianYOSpellingRule> {
+    MorfologikSpellingRule::load_with_lists(
         data_dir,
         MorfologikSpellerConfig {
             lang_dir: "ru",
@@ -93,6 +96,7 @@ pub fn load_yo(data_dir: &Path) -> Result<RussianYOSpellingRule> {
             ignore_token_pattern: Some(RUSSIAN_LETTERS),
             ..Default::default()
         },
+        shared.map(|r| &r.base),
     )
 }
 
