@@ -13,6 +13,7 @@
 //!   `WeightedSuggestion` is stable and compares the weight only, so the
 //!   candidate insertion order is observable in the suggestion list.
 
+use lt_core::compact::StringTable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,43 +34,52 @@ pub type AdditionalSuggestions = Arc<dyn Fn(&str) -> Vec<WeightedSuggestion> + S
 /// inner `HashMap<String, List<String>>` by hash-table slot, and
 /// `Collections.sort` is stable, so that order is visible in the
 /// suggestion list (`Stephen Hawkings` before `Stephen Hawking`).
-type JavaBucket = Vec<(String, Vec<String>)>;
+type JavaBucket = Vec<u32>;
 
-/// Builds one `JavaBucket`, preserving key insertion order for equal slots.
+/// The same candidate occurs under two normalized keys. Keep just its
+/// spelling and a link for each key, in original insertion order.
 #[derive(Default)]
-struct BucketBuilder {
-    entries: Vec<(String, Vec<String>)>,
-    index: HashMap<String, usize>,
+struct Candidates {
+    keys: StringTable<u32>,
+    forms: StringTable<()>,
+    links: Vec<(u32, u32)>,
 }
 
-impl BucketBuilder {
-    /// `MultitokenSpeller.addToMap`.
-    fn add(&mut self, key: &str, value: &str) {
-        if let Some(&i) = self.index.get(key) {
-            let list = &mut self.entries[i].1;
-            if !list.iter().any(|v| v == value) {
-                list.push(value.to_string());
-            }
+impl Candidates {
+    fn add(&mut self, key: &str, form: u32) -> u32 {
+        let id = self.keys.intern(key, u32::MAX);
+        let head = self.keys.get_or_insert(key, u32::MAX);
+        let next = self.links.len() as u32;
+        if *head == u32::MAX {
+            *head = next;
         } else {
-            self.index.insert(key.to_string(), self.entries.len());
-            self.entries
-                .push((key.to_string(), vec![value.to_string()]));
+            let mut link = *head;
+            loop {
+                let (existing, tail) = &mut self.links[link as usize];
+                if *existing == form {
+                    return id;
+                }
+                if *tail == u32::MAX {
+                    *tail = next;
+                    break;
+                }
+                link = *tail;
+            }
         }
+        self.links.push((form, u32::MAX));
+        id
     }
 
-    /// Sort the keys by their slot in the final `HashMap` table. Java
-    /// doubles the table (starting at 16) whenever `size` exceeds 75% of the
-    /// capacity; iteration walks the slots in index order and each slot's
-    /// chain in insertion order.
-    fn finish(self) -> JavaBucket {
-        let capacity = java_hashmap_capacity(self.entries.len());
-        let mut keyed: Vec<(u32, (String, Vec<String>))> = self
-            .entries
-            .into_iter()
-            .map(|entry| (java_hashmap_slot(&entry.0, capacity), entry))
-            .collect();
-        keyed.sort_by_key(|(slot, _)| *slot);
-        keyed.into_iter().map(|(_, entry)| entry).collect()
+    fn forms(&self, key: u32) -> impl Iterator<Item = &str> + Clone {
+        let mut link = *self.keys.value(key);
+        std::iter::from_fn(move || {
+            if link == u32::MAX {
+                return None;
+            }
+            let (form, next) = self.links[link as usize];
+            link = next;
+            Some(self.forms.key(form))
+        })
     }
 }
 
@@ -95,7 +105,7 @@ fn java_hashmap_slot(key: &str, capacity: u32) -> u32 {
 
 pub struct MultitokenSpeller {
     by_first_char: HashMap<char, JavaBucket>,
-    no_spaces_key: HashMap<String, Vec<String>>,
+    candidates: Candidates,
     is_misspelled: IsMisspelled,
     is_exception: IsException,
     additional_suggestions: AdditionalSuggestions,
@@ -182,8 +192,8 @@ impl MultitokenSpeller {
         is_misspelled: IsMisspelled,
         prepare: fn(&str) -> Vec<String>,
     ) -> Self {
-        let mut by_first_char: HashMap<char, BucketBuilder> = HashMap::new();
-        let mut no_spaces_key: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_first_char: HashMap<char, JavaBucket> = HashMap::new();
+        let mut candidates = Candidates::default();
         for path in paths {
             let Ok(content) = lt_data::fs::read_to_string(path) else {
                 continue;
@@ -202,17 +212,26 @@ impl MultitokenSpeller {
                         // one-token suggestions come from the spelling rule
                         continue;
                     }
-                    by_first_char
-                        .entry(key.chars().next().unwrap_or(' '))
-                        .or_default()
-                        .add(&key, &line);
-                    add_to_map(&mut no_spaces_key, &key.replace(' ', ""), line);
+                    let form = candidates.forms.intern(&line, ());
+                    let new_key = !candidates.keys.contains(&key);
+                    let id = candidates.add(&key, form);
+                    if new_key {
+                        by_first_char
+                            .entry(key.chars().next().unwrap_or(' '))
+                            .or_default()
+                            .push(id);
+                    }
+                    candidates.add(&key.replace(' ', ""), form);
                 }
             }
         }
+        for bucket in by_first_char.values_mut() {
+            let capacity = java_hashmap_capacity(bucket.len());
+            bucket.sort_by_key(|&id| java_hashmap_slot(candidates.keys.key(id), capacity));
+        }
         Self {
-            by_first_char: finish_buckets(by_first_char),
-            no_spaces_key,
+            by_first_char,
+            candidates,
             is_misspelled,
             is_exception: Arc::new(|_, _| false),
             additional_suggestions: Arc::new(|_| Vec::new()),
@@ -224,7 +243,7 @@ impl MultitokenSpeller {
     /// forms), with the German `isException` override
     /// (`GermanMultitokenSpeller`).
     pub fn load_german(paths: &[std::path::PathBuf], is_misspelled: IsMisspelled) -> Self {
-        let mut speller = Self::load_german_lines(paths, is_misspelled);
+        let mut speller = Self::load_with_prepare(paths, is_misspelled, prepare_line_german);
         speller.is_exception = Arc::new(|original, candidate| {
             !original.is_empty()
                 && original
@@ -233,49 +252,6 @@ impl MultitokenSpeller {
                 && (original.ends_with('s') || original.ends_with('-'))
         });
         speller
-    }
-
-    fn load_german_lines(paths: &[std::path::PathBuf], is_misspelled: IsMisspelled) -> Self {
-        let mut by_first_char: HashMap<char, BucketBuilder> = HashMap::new();
-        let mut no_spaces_key: HashMap<String, Vec<String>> = HashMap::new();
-        for path in paths {
-            let Ok(content) = lt_data::fs::read_to_string(path) else {
-                continue;
-            };
-            for line_original in content.lines() {
-                if line_original.is_empty() || line_original.starts_with('#') {
-                    continue;
-                }
-                let tag_line = line_original
-                    .split('#')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                for line in prepare_line_german(&tag_line) {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let key = normalize_key(&line);
-                    if !key.contains(' ') {
-                        // one-token suggestions come from the spelling rule
-                        continue;
-                    }
-                    by_first_char
-                        .entry(key.chars().next().unwrap_or(' '))
-                        .or_default()
-                        .add(&key, &line);
-                    add_to_map(&mut no_spaces_key, &key.replace(' ', ""), line);
-                }
-            }
-        }
-        Self {
-            by_first_char: finish_buckets(by_first_char),
-            no_spaces_key,
-            is_misspelled,
-            is_exception: Arc::new(|_, _| false),
-            additional_suggestions: Arc::new(|_| Vec::new()),
-        }
     }
 
     pub fn suggestions(
@@ -300,12 +276,13 @@ impl MultitokenSpeller {
         let normalized_word = normalize_key(word);
         let mut weighted: Vec<(usize, String)> = Vec::new();
         let normalized_no_spaces = normalized_word.replace(' ', "");
-        if let Some(candidates) = self.no_spaces_key.get(&normalized_no_spaces) {
-            if self.stop_searching(candidates, original_word) {
+        if let Some(id) = self.candidates.keys.id(&normalized_no_spaces) {
+            let candidates = self.candidates.forms(id);
+            if self.stop_searching(candidates.clone(), original_word) {
                 return Vec::new();
             }
             for candidate in candidates {
-                weighted.push((0, candidate.clone()));
+                weighted.push((0, candidate.to_string()));
             }
         }
         if weighted.is_empty() {
@@ -313,8 +290,10 @@ impl MultitokenSpeller {
                 return Vec::new();
             };
             if let Some(bucket) = self.by_first_char.get(&first_char) {
-                for (normalized_candidate, candidates) in bucket {
-                    if self.stop_searching(candidates, original_word) {
+                for &id in bucket {
+                    let normalized_candidate = self.candidates.keys.key(id);
+                    let candidates = self.candidates.forms(id);
+                    if self.stop_searching(candidates.clone(), original_word) {
                         return Vec::new();
                     }
                     if normalized_candidate
@@ -331,7 +310,7 @@ impl MultitokenSpeller {
                     let total_distance: usize = distances.iter().sum();
                     if total_distance < 1 {
                         for candidate in candidates {
-                            weighted.push((0, candidate.clone()));
+                            weighted.push((0, candidate.to_string()));
                         }
                         // several candidates with different casing are allowed
                         if weighted.len() == 2 {
@@ -361,7 +340,7 @@ impl MultitokenSpeller {
                     }
                     if total_distance <= max_edit_distance(normalized_candidate, &normalized_word) {
                         for candidate in candidates {
-                            weighted.push((total_distance, candidate.clone()));
+                            weighted.push((total_distance, candidate.to_string()));
                         }
                     }
                 }
@@ -401,8 +380,12 @@ impl MultitokenSpeller {
         results
     }
 
-    fn stop_searching(&self, candidates: &[String], original_word: &str) -> bool {
-        for candidate in candidates {
+    fn stop_searching<'a>(
+        &self,
+        candidates: impl Iterator<Item = &'a str> + Clone,
+        original_word: &str,
+    ) -> bool {
+        for candidate in candidates.clone() {
             if (self.is_exception)(original_word, candidate) {
                 return true;
             }
@@ -411,7 +394,7 @@ impl MultitokenSpeller {
             }
         }
         for candidate in candidates {
-            if *candidate == candidate.to_lowercase() && titlecase(candidate) == original_word {
+            if candidate == candidate.to_lowercase() && titlecase(candidate) == original_word {
                 return true;
             }
         }
@@ -473,13 +456,6 @@ fn prepare_line_english(line: &str) -> Vec<String> {
     }
 }
 
-fn add_to_map(map: &mut HashMap<String, Vec<String>>, key: &str, value: String) {
-    let list = map.entry(key.to_string()).or_default();
-    if !list.contains(&value) {
-        list.push(value);
-    }
-}
-
 /// `Spanish.prepareLineForSpeller`: `form\tTAG` / `form;TAG` lines keep the
 /// form only for `N*`, `_Latin_` and `LOC_ADV` tags; everything else passes
 /// through (the `#` comment was already stripped by the caller).
@@ -532,13 +508,6 @@ fn prepare_line_french(line: &str) -> Vec<String> {
 /// (`Collections.singletonList(s)`): the whole line is the entry.
 fn prepare_line_dutch(line: &str) -> Vec<String> {
     vec![line.to_string()]
-}
-
-fn finish_buckets(builders: HashMap<char, BucketBuilder>) -> HashMap<char, JavaBucket> {
-    builders
-        .into_iter()
-        .map(|(first_char, builder)| (first_char, builder.finish()))
-        .collect()
 }
 
 /// German `Language.prepareLineForSpeller`: `form[/TAG]` → `form` plus the
@@ -772,7 +741,9 @@ mod tests {
         assert!(speller
             .by_first_char
             .get(&'m')
-            .is_some_and(|b| b.iter().any(|(key, _)| key == "menage a trois")));
+            .is_some_and(|b| b
+                .iter()
+                .any(|&id| speller.candidates.keys.key(id) == "menage a trois")));
         // exact normalized key hit → suggestions with weight 0
         let sugg = speller.suggestions("menage a trois", false);
         assert!(!sugg.is_empty());
