@@ -1,7 +1,7 @@
 //! OpenNLP POS tagger (1.5-era classic features): `DefaultPOSContextGenerator`
 //! + `DefaultPOSSequenceValidator` + the XML tag dictionary (`tags.tagdict`).
 
-use std::collections::HashMap;
+use lt_core::compact::StringTable;
 
 use lt_core::{CoreError, Result};
 
@@ -11,18 +11,20 @@ use crate::model::{FeatureSink, GenericModel};
 /// `opennlp.tools.postag.POXDictionary`-equivalent: word → allowed tags,
 /// loaded from the `<dictionary><entry tags="..."><token>...` XML.
 pub struct PosDictionary {
-    map: HashMap<String, Vec<String>>,
+    map: StringTable<u32>,
+    tags: StringTable<()>,
     case_sensitive: bool,
 }
 
 impl PosDictionary {
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut map = HashMap::new();
+        let mut map = StringTable::default();
+        let mut tags = StringTable::default();
         let mut reader = quick_xml::Reader::from_reader(bytes);
         use quick_xml::events::Event;
         let mut buf = Vec::new();
         let mut current_word: Option<String> = None;
-        let mut current_tags: Option<Vec<String>> = None;
+        let mut current_tags = None;
         // `DictionaryEntryPersistor` default: case-sensitive unless the
         // `caseSensitive` attribute explicitly says otherwise
         let mut case_sensitive = true;
@@ -47,7 +49,7 @@ impl PosDictionary {
                                     .unescape_value()
                                     .map(|s| s.into_owned())
                                     .unwrap_or_default();
-                                current_tags = Some(v.split(' ').map(str::to_string).collect());
+                                current_tags = Some(tags.intern(&v, ()));
                             }
                         }
                     }
@@ -72,7 +74,12 @@ impl PosDictionary {
                     b"entry" => {
                         if let (Some(word), Some(tags)) = (current_word.take(), current_tags.take())
                         {
-                            map.insert(word, tags);
+                            let word = if case_sensitive {
+                                word
+                            } else {
+                                word.to_lowercase()
+                            };
+                            *map.get_or_insert(&word, tags) = tags;
                         }
                     }
                     _ => {}
@@ -85,26 +92,20 @@ impl PosDictionary {
             }
             buf.clear();
         }
-        if !case_sensitive {
-            // Java `POSDictionary.create`: lower-case the keys at load time
-            let lowered = map
-                .iter()
-                .map(|(k, v)| (k.to_lowercase(), v.clone()))
-                .collect();
-            map = lowered;
-        }
         Ok(Self {
             map,
+            tags,
             case_sensitive,
         })
     }
 
-    pub fn get_tags(&self, word: &str) -> Option<&Vec<String>> {
-        if self.case_sensitive {
+    fn get_tags(&self, word: &str) -> Option<&str> {
+        let id = if self.case_sensitive {
             self.map.get(word)
         } else {
             self.map.get(&word.to_lowercase())
-        }
+        }?;
+        Some(self.tags.key(*id))
     }
 }
 
@@ -230,7 +231,7 @@ pub fn pos_valid(
         None => true,
         Some(d) => match d.get_tags(&tokens[i]) {
             None => true,
-            Some(tags) => tags.iter().any(|t| t == model.outcome(outcome)),
+            Some(tags) => tags.split(' ').any(|t| t == model.outcome(outcome)),
         },
     }
 }

@@ -3,10 +3,12 @@
 //! `pos.model` / `chunker.model` / `token.model` entries of LT's vendored
 //! 1.5-era OpenNLP models).
 
+pub mod index;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
+use lt_core::compact::StringTable;
 use lt_core::{CoreError, Result};
 
 /// Sequential reader over a model entry's bytes (Java `DataInputStream`
@@ -211,8 +213,13 @@ pub struct Context {
 /// then the parameter matrix.
 pub struct GenericModel {
     outcome_labels: Vec<String>,
-    pred_index: HashMap<String, usize>,
-    params: Vec<Context>,
+    index: Option<index::Index>,
+    pred_index: StringTable<u32>,
+    // One range per predicate. Keep votes in file order, including repeated
+    // outcomes, so floating-point accumulation is identical to GISModel.
+    starts: Vec<u32>,
+    outcomes: Vec<u32>,
+    weights: Vec<f64>,
 }
 
 impl GenericModel {
@@ -235,56 +242,66 @@ impl GenericModel {
         }
 
         let num_patterns = r.read_int()? as usize;
-        let mut patterns: Vec<(usize, Vec<usize>)> = Vec::with_capacity(num_patterns);
+        let mut patterns = Vec::with_capacity(num_patterns);
+        let mut outcomes = Vec::new();
+        let mut starts = Vec::new();
         for _ in 0..num_patterns {
             let spec = r.read_utf()?;
-            let mut ints = spec
-                .split(' ')
-                .map(|s| s.parse::<usize>())
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| CoreError::Data(format!("bad outcome pattern '{spec}': {e}")))?;
-            if ints.is_empty() {
-                return Err(CoreError::Data("empty outcome pattern".into()));
-            }
-            let count = ints.remove(0);
-            patterns.push((count, ints));
+            let invalid = || CoreError::Data(format!("bad outcome pattern '{spec}'"));
+            let mut ints = spec.split(' ');
+            let count: usize = ints
+                .next()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(invalid)?;
+            let pattern = ints
+                .map(|n| {
+                    n.parse::<u32>()
+                        .ok()
+                        .filter(|&id| (id as usize) < num_outcomes)
+                        .ok_or_else(invalid)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            patterns.push((count, pattern));
         }
-
         let num_preds = r.read_int()? as usize;
-        let mut pred_labels = Vec::with_capacity(num_preds);
-        let mut pred_index = HashMap::with_capacity(num_preds);
+        if num_preds > bytes.len() / 2 {
+            return Err(CoreError::Data("invalid predicate count".into()));
+        }
+        let mut pred_index = StringTable::with_capacity(num_preds);
         for i in 0..num_preds {
             let label = r.read_utf()?;
-            pred_index.insert(label.clone(), i);
-            pred_labels.push(label);
+            *pred_index.get_or_insert(&label, i as u32) = i as u32;
         }
 
-        // parameters: for each pattern, `count` contexts with one weight per
-        // outcome in the pattern
-        let mut params = Vec::with_capacity(num_preds);
-        for (count, outcome_pattern) in &patterns {
-            for _ in 0..*count {
-                let mut weights = Vec::with_capacity(outcome_pattern.len());
-                for _ in 0..outcome_pattern.len() {
-                    weights.push(r.read_double()?);
-                }
-                params.push(Context {
-                    outcomes: outcome_pattern.clone(),
-                    parameters: weights,
-                });
+        let votes = (bytes.len() - r.pos) / 8;
+        starts.reserve_exact(num_preds + 1);
+        outcomes.reserve_exact(votes);
+        for (count, pattern) in patterns {
+            if count > num_preds - starts.len()
+                || count.saturating_mul(pattern.len()) > votes - outcomes.len()
+            {
+                return Err(CoreError::Data("invalid parameter count".into()));
+            }
+            for _ in 0..count {
+                starts.push(outcomes.len() as u32);
+                outcomes.extend_from_slice(&pattern);
             }
         }
-        if params.len() != num_preds {
-            return Err(CoreError::Data(format!(
-                "parameter count {} != predicate count {num_preds}",
-                params.len()
-            )));
+        if starts.len() != num_preds || outcomes.len() > u32::MAX as usize {
+            return Err(CoreError::Data("invalid parameter count".into()));
         }
-        let _ = pred_labels;
+        starts.push(outcomes.len() as u32);
+        let mut weights = Vec::with_capacity(outcomes.len());
+        for _ in 0..outcomes.len() {
+            weights.push(r.read_double()?);
+        }
         Ok(Self {
+            index: None,
             outcome_labels,
             pred_index,
-            params,
+            starts,
+            outcomes,
+            weights,
         })
     }
 
@@ -298,7 +315,10 @@ impl GenericModel {
 
     /// Predicate index of a feature name (`null` when the model has none).
     pub fn pred_id(&self, feature: &str) -> Option<u32> {
-        self.pred_index.get(feature).map(|&i| i as u32)
+        if let Some(index) = &self.index {
+            return index.id(feature);
+        }
+        self.pred_index.get(feature).copied()
     }
 
     /// `GISModel.eval` with the uniform prior: log(1/numOutcomes) plus the
@@ -312,10 +332,18 @@ impl GenericModel {
         for s in sums.iter_mut() {
             *s = prior;
         }
-        for &pid in ids {
-            let ctx = &self.params[pid as usize];
-            for (i, &o) in ctx.outcomes.iter().enumerate() {
-                sums[o] += ctx.parameters[i];
+        if let Some(index) = &self.index {
+            index.add(ids, sums);
+        } else {
+            for &pid in ids {
+                let pid = pid as usize;
+                let range = self.starts[pid] as usize..self.starts[pid + 1] as usize;
+                for (&o, &weight) in self.outcomes[range.clone()]
+                    .iter()
+                    .zip(&self.weights[range])
+                {
+                    sums[o as usize] += weight;
+                }
             }
         }
         let mut normal = 0.0;

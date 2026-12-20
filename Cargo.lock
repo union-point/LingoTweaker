@@ -1015,6 +1015,8 @@ dependencies = [
  "lt-data",
  "lt-pattern",
  "quick-xml",
+ "serde_json",
+ "sha2",
  "zip",
 ]
 

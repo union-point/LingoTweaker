@@ -46,23 +46,25 @@ impl EnglishChunker {
     /// `en-pos-maxent.bin`, `en-chunker.bin`.
     pub fn load(models_dir: &Path) -> Result<Self> {
         let token = ModelFile::load(&models_dir.join("en-token.bin"))?;
-        let pos = ModelFile::load(&models_dir.join("en-pos-maxent.bin"))?;
-        let chk = ModelFile::load(&models_dir.join("en-chunker.bin"))?;
         let token_model =
             GenericModel::read(token.entries.get("token.model").ok_or_else(|| {
                 CoreError::Data("en-token.bin: missing token.model entry".into())
             })?)?;
+        drop(token);
+        let pos = ModelFile::load(&models_dir.join("en-pos-maxent.bin"))?;
         let pos_model = GenericModel::read(pos.entries.get("pos.model").ok_or_else(|| {
             CoreError::Data("en-pos-maxent.bin: missing pos.model entry".into())
         })?)?;
-        let chunk_model =
-            GenericModel::read(chk.entries.get("chunker.model").ok_or_else(|| {
-                CoreError::Data("en-chunker.bin: missing chunker.model entry".into())
-            })?)?;
         let tagdict_bytes = pos.entries.get("tags.tagdict").ok_or_else(|| {
             CoreError::Data("en-pos-maxent.bin: missing tags.tagdict entry".into())
         })?;
         let tagdict = pos::PosDictionary::read(tagdict_bytes)?;
+        drop(pos);
+        let chk = ModelFile::load(&models_dir.join("en-chunker.bin"))?;
+        let chunk_model =
+            GenericModel::read(chk.entries.get("chunker.model").ok_or_else(|| {
+                CoreError::Data("en-chunker.bin: missing chunker.model entry".into())
+            })?)?;
         Ok(Self {
             token_model,
             pos_model,
