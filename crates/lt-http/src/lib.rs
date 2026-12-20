@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -84,6 +84,9 @@ pub struct AppState {
     /// `Arc` until that request finishes. Keyed by lowercased long code; variant
     /// resolution therefore goes through [`Lang::info`] rather than list order.
     engines: RwLock<BTreeMap<String, CachedEngine>>,
+    /// Serialize cold builds for a language, without blocking hits or
+    /// unrelated languages. Use only static keys from the language registry.
+    building: Mutex<BTreeMap<&'static str, Arc<Mutex<()>>>>,
     /// Languages whose engine failed to build, with the error. A negative cache:
     /// without it a broken language would re-attempt its build on every request
     /// instead of answering 501 immediately.
@@ -94,7 +97,7 @@ pub struct AppState {
 
 struct CachedEngine {
     engine: Arc<Engine>,
-    used_at: u64,
+    used_at: AtomicU64,
 }
 
 /// How many language engines to keep in memory at once.
@@ -208,6 +211,7 @@ impl AppState {
             build_date: build_date.into(),
             allow_origin,
             engines: RwLock::new(BTreeMap::new()),
+            building: Mutex::default(),
             failed: RwLock::new(BTreeMap::new()),
             used: AtomicU64::new(0),
         })
@@ -240,20 +244,27 @@ impl AppState {
         let long_code = canonical_long_code(code)
             .ok_or_else(|| format!("{code} is not a language code known to LingoTweaker."))?;
 
-        {
+        let cached = || {
             let engines = self.engines.read().expect("engines lock");
-            if let Some(cached) = engines.get(&long_code) {
-                let engine = Arc::clone(&cached.engine);
-                drop(engines);
-                let stamp = self.used.fetch_add(1, Ordering::Relaxed) + 1;
-                self.engines
-                    .write()
-                    .expect("engines lock")
-                    .get_mut(&long_code)
-                    .expect("just read it")
-                    .used_at = stamp;
-                return Ok((long_code, engine));
-            }
+            let entry = engines.get(&long_code)?;
+            let stamp = self.used.fetch_add(1, Ordering::Relaxed) + 1;
+            // Touch the same entry while the read guard still pins it.
+            entry.used_at.fetch_max(stamp, Ordering::Relaxed);
+            Some(Arc::clone(&entry.engine))
+        };
+        if let Some(engine) = cached() {
+            return Ok((long_code, engine));
+        }
+        let gate = self
+            .building
+            .lock()
+            .expect("build registry")
+            .entry(lang.info().code)
+            .or_default()
+            .clone();
+        let _guard = gate.lock().expect("language build");
+        if let Some(engine) = cached() {
+            return Ok((long_code, engine));
         }
         if let Some(error) = self.failed.read().expect("failed lock").get(&long_code) {
             return Err(error.clone());
@@ -273,13 +284,15 @@ impl AppState {
             .map_err(|error| format!("{long_code}: {error}"))?;
         let engine = Arc::new(built);
 
+        let cap = cache_cap();
+        if cap == 0 {
+            return Ok((long_code, engine));
+        }
         let mut engines = self.engines.write().expect("engines lock");
-        if engines.len() >= cache_cap().max(1) {
-            // Evict the least recently used. With the cap at 0 the map never
-            // fills and every check builds its own engine.
+        if engines.len() >= cap {
             if let Some(evicted) = engines
                 .iter()
-                .min_by_key(|(_, cached)| cached.used_at)
+                .min_by_key(|(_, cached)| cached.used_at.load(Ordering::Relaxed))
                 .map(|(key, _)| key.clone())
             {
                 engines.remove(&evicted);
@@ -290,7 +303,7 @@ impl AppState {
             long_code.clone(),
             CachedEngine {
                 engine: Arc::clone(&engine),
-                used_at: stamp,
+                used_at: AtomicU64::new(stamp),
             },
         );
         Ok((long_code, engine))
@@ -313,6 +326,7 @@ impl AppState {
             build_date: build_date.into(),
             allow_origin,
             engines: RwLock::new(BTreeMap::new()),
+            building: Mutex::default(),
             failed: RwLock::new(BTreeMap::new()),
             used: AtomicU64::new(0),
         }
@@ -1220,6 +1234,32 @@ mod tests {
                 )),
             }
         }))
+    }
+
+    #[test]
+    fn concurrent_initial_requests_share_one_engine() {
+        let Ok(state) = AppState::new("test", "unknown", None) else {
+            return;
+        };
+        if cache_cap() == 0 {
+            return;
+        }
+        let ready = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        ready.wait();
+                        state.engine("gn").unwrap().1
+                    })
+                })
+                .collect::<Vec<_>>();
+            let engines = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>();
+            assert!(engines.iter().all(|e| Arc::ptr_eq(e, &engines[0])));
+        });
     }
 
     fn has_engines(s: &AppState) -> bool {
