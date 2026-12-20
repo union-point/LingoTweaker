@@ -1041,7 +1041,9 @@ name = "lt-core"
 version = "0.2.8"
 dependencies = [
  "fancy-regex",
+ "hashbrown",
  "regex",
+ "rustc-hash",
  "serde",
  "serde_json",
  "thiserror",

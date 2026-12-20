@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod compact;
 pub mod detect;
 pub mod regex_util;
 
