@@ -1977,6 +1977,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_auto_checks_use_the_detected_engine() {
+        let router = router(state());
+        for (text, misspelled) in [
+            ("Это ашибка в тексте.", true),
+            ("Это ошибка в тексте.", false),
+            ("Как дела?", false),
+        ] {
+            let body = serde_urlencoded::to_string([
+                ("text", text),
+                ("language", "auto"),
+                ("preferredVariants", "en-US,ru-RU"),
+            ])
+            .unwrap();
+            let (status, value) = send(router.clone(), "POST", "/v2/check", &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(value["language"]["code"], "ru-RU");
+            assert_eq!(value["language"]["detectedLanguage"]["source"], "ngram");
+            let matches = value["matches"].as_array().unwrap();
+            if misspelled {
+                assert!(matches
+                    .iter()
+                    .any(|m| m["rule"]["id"] == "MORFOLOGIK_RULE_RU_RU"));
+            } else {
+                assert!(matches.is_empty(), "{text}: {matches:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn short_detection_respects_restrictions_and_keeps_the_ranking() {
+        let router = router(state());
+        for (text, restrict, expected) in [
+            ("Привет!", "ru,en", json!("ru")),
+            ("Привет!", "en", Value::Null),
+            ("Привет Hello", "ru", Value::Null),
+        ] {
+            let body =
+                serde_urlencoded::to_string([("text", text), ("restrict", restrict)]).unwrap();
+            let (status, value) = send(router.clone(), "POST", "/v3/detect", &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(value["resolved"], expected);
+            if restrict.contains("ru") {
+                assert_eq!(value["candidates"][0]["language"], "ru");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn v3_detect_abstains_on_short_text() {
         let router = router(state());
         let body = serde_urlencoded::to_string([("text", "Hej.")]).unwrap();

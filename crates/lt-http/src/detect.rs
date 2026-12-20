@@ -94,26 +94,14 @@ impl Outcome {
 /// for `sv,en` does not want `nrd` just because the text contains a Nordum
 /// marker.
 ///
-/// One model pass feeds both the ranking and the decision, rather than calling
-/// `lt_core::detect::candidates` and `lt_core::detect::detect` in turn the way
-/// the wasm binding does: here the ranking is frequently reported alongside the
-/// decision (and per sentence), so a second prediction per request would show
-/// up in the response time. The gate rules are `lt_core::detect`'s, applied by
-/// `lt_core::detect::cleared_candidates`, so the two surfaces cannot drift.
-/// `gates` is `None` for the calibrated defaults. Detection is cheap enough that
-/// this is not worth an `Option` at every call site, but a caller that has tuned
-/// the gates passes them and gets exactly the behaviour it asked for.
+/// One model pass feeds the ranking and the decision, just as in Wasm.
 pub fn language_of(text: &str, restrict: Option<&[Lang]>, gates: Option<&Gates>) -> Outcome {
     let gates = gates.copied().unwrap_or_default();
     let lexicon = lexicon();
     let model = lt::detect_model::bundled();
     let refiner = lt::detect_refiner::bundled();
-    let candidates = detect::candidates(text, lexicon, model, refiner, &gates);
-    let candidates: Vec<Candidate> = candidates
-        .into_iter()
-        .filter(|candidate| restrict.is_none_or(|restrict| restrict.contains(&candidate.lang)))
-        .collect();
-    let detected = detect::cleared_candidates(&candidates, text, &gates);
+    let (candidates, detected) =
+        detect::rank_and_detect(text, lexicon, model, refiner, &gates, restrict);
     Outcome {
         detected,
         candidates,

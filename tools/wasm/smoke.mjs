@@ -1,6 +1,6 @@
 // Node smoke test for the wasm bindings: build a Guaraní engine from a data
 // pack and check that a misspelled sentence produces matches, then detect the
-// language of two sentences with the free detection function.
+// language of several sentences with the free detection function.
 //
 //   cargo run --release -p lt-data --bin pack_data -- data gn /tmp/lt-gn.pack
 //   wasm-pack build crates/lt-wasm --target nodejs --out-dir ../../target/wasm-pkg/node
@@ -64,7 +64,7 @@ console.log(
 
 // Detection is a free function rather than an engine method — it is what picks
 // the language an engine is then built for — and it needs no data pack: the
-// model and the Nordum marker list are embedded in the wasm binary.
+// model, common-word index and Nordum marker list are embedded in the wasm binary.
 const detected = JSON.parse(
   detect_json("Jag arbetar inte i dag, men jag kommer hem efter jobbet."),
 );
@@ -75,6 +75,19 @@ const detected = JSON.parse(
 if (detected.resolved !== "sv" || detected.detected.source !== "fasttext") {
   console.error(`FAIL: expected sv from the model, got ${JSON.stringify(detected)}`);
   process.exit(1);
+}
+
+for (const [sample, expected] of [
+  ["Привет!", "ru"],
+  ["Как дела?", "ru"],
+  ["Bonjour", "fr"],
+  ["Hello Привет", null],
+  ["Да", null],
+]) {
+  const result = JSON.parse(detect_json(sample));
+  if (result.resolved !== expected) {
+    throw new Error(`Unexpected detection for ${sample}: ${JSON.stringify(result)}`);
+  }
 }
 
 // Nordum is decided by the embedded marker list, not by the model: no statistical
