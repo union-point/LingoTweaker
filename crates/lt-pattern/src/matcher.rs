@@ -10,7 +10,9 @@
 //! scope for v1 (see `RuleDef::complex_pattern` / `has_filter` /
 //! `has_chunk_attrs`).
 
+mod program;
 use fancy_regex::Regex as FancyRegex;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -23,7 +25,7 @@ use crate::{MatchRefSpec, MessageMatchRef, PatternToken, SuggestionPart};
 
 /// Extracted text-value sets (`StringMatcher.getPossibleRegexpValues`) with a
 /// fast hasher: `text_set_hit` is one of the hottest matcher paths.
-pub(crate) type TextSet = std::collections::HashSet<String, rustc_hash::FxBuildHasher>;
+pub(crate) type TextSet = lt_core::compact::StringTable<()>;
 
 // Reusable buffer for the case-insensitive value-set lookup so the hot path
 // does not allocate a `String` per comparison (see `text_set_hit`).
@@ -74,7 +76,7 @@ pub struct CompiledToken {
     /// fast path for regexps whose complete value set is known
     /// (`StringMatcher.getPossibleRegexpValues`); values are lowercased when
     /// the matcher is case-insensitive
-    pub(crate) value_set: Option<Box<(TextSet, bool)>>,
+    pub(crate) value_set: Option<Arc<(TextSet, bool)>>,
     negate: bool,
     pub postag: Option<PosTagMatcher>,
     /// raw `postag` attribute (Java `PatternToken.getPOStag`; the
@@ -128,7 +130,7 @@ pub struct CompiledException {
     /// fast path for non-regexp text matchers: literal + case_sensitive
     pub(crate) literal: Option<(String, bool)>,
     /// fast path for regexps whose complete value set is known
-    pub(crate) value_set: Option<Box<(TextSet, bool)>>,
+    pub(crate) value_set: Option<Arc<(TextSet, bool)>>,
     pub postag: Option<PosTagMatcher>,
     /// `postag` matches the special `UNKNOWN` tag (precomputed)
     pos_unknown: bool,
@@ -143,8 +145,10 @@ pub struct CompiledException {
 /// (fast, same leftmost-first semantics), else `fancy-regex` for lookaround
 /// and backreferences.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum TextRegex {
     Fast(regex::Regex),
+    Compact(Box<program::Program>),
     Fancy(FancyRegex),
     /// Most token expressions belong to rules eliminated by hints. Validate
     /// them at load time, but only keep a program after its first search.
@@ -158,6 +162,7 @@ pub enum TextRegex {
 impl TextRegex {
     pub fn is_match(&self, s: &str) -> bool {
         match self {
+            TextRegex::Compact(re) => re.is_match(s),
             TextRegex::Fast(re) => re.is_match(s),
             TextRegex::Fancy(re) => re.is_match(s).unwrap_or(false),
             TextRegex::Deferred {
@@ -214,6 +219,27 @@ fn regex_cache() -> &'static RegexCache {
 /// every token comparison, so they must go through the shared cache.
 pub fn compile_full_match_regex(pattern: &str) -> Result<std::sync::Arc<TextRegex>, String> {
     compile_regex_fast(pattern, true, true)
+}
+
+// A synthesized backreference can be unique to the document. Keep these
+// programs out of the process-wide grammar interner. A small working set
+// covers repeated attempts at the same reference within a sentence.
+fn reference_regex(source: String, case_sensitive: bool) -> Option<Arc<TextRegex>> {
+    thread_local! {
+        static REFERENCES: RefCell<HashMap<(String,bool), Arc<TextRegex>>> = RefCell::default();
+    }
+    REFERENCES.with_borrow_mut(|cache| {
+        let key = (source, case_sensitive);
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+        let re = Arc::new(compile_regex_uncached(&key.0, case_sensitive, true).ok()?);
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, re.clone());
+        Some(re)
+    })
 }
 
 fn compile_regex_fast(
@@ -309,6 +335,9 @@ fn compile_regex_uncached(
         return FancyRegex::new(&s)
             .map(TextRegex::Fancy)
             .map_err(|e| e.to_string());
+    }
+    if let Some(program) = program::Program::compile(&s) {
+        return Ok(TextRegex::Compact(Box::new(program)));
     }
     match token_regex(&s) {
         Some(re) => Ok(TextRegex::Deferred {
@@ -888,7 +917,7 @@ fn drop_quantified_anchors(pattern: &str) -> String {
 
 /// One `AbstractTokenBasedRule.TokenHint` (conservative subset: Java also
 /// derives hints from regexp patterns via `StringMatcher.getPossibleValues`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledHint {
     pub inflected: bool,
     pub values_lower: Vec<String>,
@@ -975,7 +1004,7 @@ fn compile_text_matcher(
     (
         Option<std::sync::Arc<TextRegex>>,
         Option<(String, bool)>,
-        Option<Box<(TextSet, bool)>>,
+        Option<Arc<(TextSet, bool)>>,
     ),
     String,
 > {
@@ -994,12 +1023,15 @@ fn compile_text_matcher(
             Ok((None, Some((values[0].clone(), case_sensitive)), None))
         }
         Some(values) => {
-            let set: TextSet = if case_sensitive {
-                values.into_iter().collect()
-            } else {
-                values.iter().map(|v| v.to_lowercase()).collect()
-            };
-            Ok((None, None, Some(Box::new((set, case_sensitive)))))
+            let mut set = TextSet::with_capacity(values.len());
+            for v in values {
+                if case_sensitive {
+                    set.intern(&v, ());
+                } else {
+                    set.intern(&v.to_lowercase(), ());
+                }
+            }
+            Ok((None, None, Some(Arc::new((set, case_sensitive)))))
         }
         None => Ok((
             Some(compile_regex_fast(text, case_sensitive, true)?),
@@ -1017,7 +1049,8 @@ fn has_string_that_must_match(t: &PatternToken) -> bool {
         && !t.text.as_deref().unwrap_or("").is_empty()
 }
 
-pub(crate) fn compile_token(t: &PatternToken) -> Result<CompiledToken, String> {
+#[doc(hidden)]
+pub fn compile_token(t: &PatternToken) -> Result<CompiledToken, String> {
     // reference elements are compiled per match attempt (`resolve_references`)
     let (text, literal, value_set) = compile_text_matcher(
         t.text.as_deref(),
@@ -1201,7 +1234,8 @@ fn compile_sequence(
 
 /// Expand `<or>` groups the way `PatternRuleHandler.createRules` does: one
 /// concrete rule per OR alternative (nested alternatives included).
-fn expand_or_groups(pt: &[PatternToken]) -> Vec<Vec<PatternToken>> {
+#[doc(hidden)]
+pub fn expand_or_groups(pt: &[PatternToken]) -> Vec<Vec<PatternToken>> {
     let mut results: Vec<Vec<PatternToken>> = vec![Vec::new()];
     for element in pt {
         let mut next = Vec::new();
@@ -1249,13 +1283,17 @@ pub fn compile_patterns(
     marker_start: Option<usize>,
     marker_end: Option<usize>,
 ) -> Result<Vec<CompiledPattern>, String> {
+    let compile = |seq: &[PatternToken]| {
+        let mut compiled = compile_sequence(seq, marker_start, marker_end, None)?;
+        compiled.anchor = pattern_hints(seq).2;
+        Ok(compiled)
+    };
+    if pt.iter().all(|t| t.or_group.is_empty()) {
+        return Ok(vec![compile(pt)?]);
+    }
     expand_or_groups(pt)
         .iter()
-        .map(|seq| {
-            let mut compiled = compile_sequence(seq, marker_start, marker_end, None)?;
-            compiled.anchor = pattern_hints(seq).2;
-            Ok(compiled)
-        })
+        .map(|seq| compile(seq))
         .collect()
 }
 
@@ -1769,12 +1807,16 @@ fn java_regex(pattern: &str) -> Option<FancyRegex> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<FancyRegex>>>> =
         std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut cache = cache.lock().unwrap();
-    cache.get(pattern).cloned().unwrap_or_else(|| {
-        let compiled = java_regex_uncached(pattern);
-        cache.insert(pattern.to_string(), compiled.clone());
-        compiled
-    })
+    if let Some(hit) = cache.lock().unwrap().get(pattern) {
+        return hit.clone();
+    }
+    let compiled = java_regex_uncached(pattern);
+    let mut entries = cache.lock().unwrap();
+    if entries.len() >= 96 {
+        entries.clear();
+    }
+    entries.insert(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 fn java_regex_uncached(pattern: &str) -> Option<FancyRegex> {
@@ -1935,11 +1977,12 @@ fn resolve_references<T: Deref<Target = AnalyzedTokenReadings>>(
         resolved.match_ref = None;
         resolved.literal = None;
         resolved.value_set = None;
-        resolved.text = Some(if token.regexp {
-            compile_regex_fast(&text, token.case_sensitive, true).ok()?
+        let source = if token.regexp {
+            text
         } else {
-            compile_regex_fast(&regex::escape(&text), token.case_sensitive, true).ok()?
-        });
+            regex::escape(&text)
+        };
+        resolved.text = Some(reference_regex(source, token.case_sensitive)?);
     }
     Some(resolved)
 }

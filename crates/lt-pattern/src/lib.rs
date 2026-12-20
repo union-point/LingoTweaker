@@ -46,7 +46,8 @@ pub struct Example {
     pub outputform: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuleDef {
     /// `id` attribute of the `<rule>` or `<rulegroup>` element.
     pub id: String,
@@ -169,6 +170,7 @@ pub struct ExceptionSpec {
 
 /// One `<token>` of a `<pattern>` (matched against AnalyzedTokenReadings).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PatternToken {
     pub text: Option<String>,
     pub regexp: bool,
