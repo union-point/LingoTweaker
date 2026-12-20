@@ -92,6 +92,13 @@ struct RepeatingMatch {
     match_data: Match,
 }
 
+type SentenceChecks = (
+    Vec<Sentence>,
+    Vec<AnalyzedSentence>,
+    Vec<Match>,
+    Vec<RepeatingMatch>,
+);
+
 mod rule_set;
 pub use rule_set::RuleSet;
 
@@ -7182,8 +7189,14 @@ impl Pipeline {
     /// Analyze `text` into sentences with the token readings of the pipeline.
     /// `disambiguate` also applies the XML disambiguation and the chunker
     /// (the state pattern rules match on). Used by the Java oracle diff
-    /// (`lt-cli analyze`).
+    /// (`lt-cli analyze`). Returns no sentences on model failure. Use
+    /// [`Self::try_analyze`] to distinguish that from empty input.
     pub fn analyze(&self, text: &str, disambiguate: bool) -> Vec<AnalyzedSentence> {
+        self.try_analyze(text, disambiguate).unwrap_or_default()
+    }
+
+    /// Analyze text and report failures reading the English chunker models.
+    pub fn try_analyze(&self, text: &str, disambiguate: bool) -> Result<Vec<AnalyzedSentence>> {
         let mut out = Vec::new();
         for (start, end) in self.sentence_spans(text) {
             let sentence_text = &text[start..end];
@@ -7361,7 +7374,7 @@ impl Pipeline {
             // would change the singular/plural NP decision, which reads the
             // token readings.
             if let Some(chunker) = &self.english_chunker {
-                chunker.add_chunk_tags(&mut analyzed.tokens);
+                chunker.add_chunk_tags(&mut analyzed.tokens)?;
             }
             if disambiguate {
                 self.apply_disambiguation(&mut analyzed, false);
@@ -7379,7 +7392,7 @@ impl Pipeline {
         // Java `getAnalyzedSentence` (the oracle `Dump` path) carries no
         // paragraph-end marker; `analyzeText`/`check` add it to the last
         // sentence in `analyze_pipeline_sentence`.
-        out
+        Ok(out)
     }
 
     /// Run the full pipeline over `text` (UTF-8 byte offsets internally).
@@ -7516,7 +7529,7 @@ impl Pipeline {
                     &disabled_categories,
                     &enabled_categories,
                 )
-            };
+            }?;
 
         // `TextLevelRule`s run before the sentence-level rules in Java
         // (`TextCheckCallable`, mode ALL). The ported text-level rules are
@@ -10636,7 +10649,7 @@ impl Pipeline {
         start: usize,
         end: usize,
         is_last: bool,
-    ) -> (lt_core::AnalyzedSentence, usize) {
+    ) -> Result<(AnalyzedSentence, usize)> {
         let mut analyzed = if self.persian.is_some() {
             crate::fa::analyze_persian_sentence(&text[start..end])
         } else if let Some(khmer) = &self.khmer {
@@ -10813,7 +10826,7 @@ impl Pipeline {
         // chunker runs on raw tokens (LT getRawAnalyzedSentence); the tags
         // survive disambiguation in place
         if let Some(chunker) = &self.english_chunker {
-            chunker.add_chunk_tags(&mut analyzed.tokens);
+            chunker.add_chunk_tags(&mut analyzed.tokens)?;
         }
         // Java `JLanguageTool.getAnalyzedSentence`: the pre-disambiguation
         // snapshot is taken after tokenizer/tagger (+ the pre-disambiguation
@@ -10853,7 +10866,7 @@ impl Pipeline {
                 !t.is_whitespace || t.is_sentence_start || t.is_sentence_end || t.is_paragraph_end
             })
             .count();
-        (analyzed, view_len)
+        Ok((analyzed, view_len))
     }
 
     /// Single-pass sentence loop (identical to the pre-parallelization code
@@ -10868,12 +10881,7 @@ impl Pipeline {
         disabled_rules: &HashSet<&str>,
         disabled_categories: &HashSet<&str>,
         enabled_categories: &HashSet<&str>,
-    ) -> (
-        Vec<Sentence>,
-        Vec<lt_core::AnalyzedSentence>,
-        Vec<Match>,
-        Vec<RepeatingMatch>,
-    ) {
+    ) -> Result<SentenceChecks> {
         let mut sentences = Vec::with_capacity(spans.len());
         let mut analyzed_sentences = Vec::with_capacity(spans.len());
         let mut matches: Vec<Match> = Vec::new();
@@ -10882,7 +10890,7 @@ impl Pipeline {
         for (span_index, (start, end)) in spans.iter().copied().enumerate() {
             let sentence_text = &text[start..end];
             let (analyzed, view_len) =
-                self.analyze_pipeline_sentence(text, start, end, span_index + 1 == spans.len());
+                self.analyze_pipeline_sentence(text, start, end, span_index + 1 == spans.len())?;
             let (sentence_matches, sentence_repeating) = self.check_analyzed_sentence(
                 &analyzed,
                 sentence_text,
@@ -10904,7 +10912,7 @@ impl Pipeline {
             });
             analyzed_sentences.push(analyzed);
         }
-        (sentences, analyzed_sentences, matches, repeating)
+        Ok((sentences, analyzed_sentences, matches, repeating))
     }
 
     /// Two-pass sentence loop: analysis and rules fan out to worker threads
@@ -10919,17 +10927,14 @@ impl Pipeline {
         disabled_rules: &HashSet<&str>,
         disabled_categories: &HashSet<&str>,
         enabled_categories: &HashSet<&str>,
-    ) -> (
-        Vec<Sentence>,
-        Vec<lt_core::AnalyzedSentence>,
-        Vec<Match>,
-        Vec<RepeatingMatch>,
-    ) {
+    ) -> Result<SentenceChecks> {
         let analyses: Vec<(lt_core::AnalyzedSentence, usize)> =
             map_sentences(spans.len(), |span_index| {
                 let (start, end) = spans[span_index];
                 self.analyze_pipeline_sentence(text, start, end, span_index + 1 == spans.len())
-            });
+            })
+            .into_iter()
+            .collect::<Result<_>>()?;
         let sentences: Vec<Sentence> = spans
             .iter()
             .map(|&(start, end)| Sentence {
@@ -10971,7 +10976,7 @@ impl Pipeline {
         }
         let analyzed_sentences: Vec<lt_core::AnalyzedSentence> =
             analyses.into_iter().map(|(analyzed, _)| analyzed).collect();
-        (sentences, analyzed_sentences, matches, repeating)
+        Ok((sentences, analyzed_sentences, matches, repeating))
     }
 
     /// Per-sentence rule pass (Java `SentenceLevelRule`s) for one analyzed

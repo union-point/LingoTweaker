@@ -709,13 +709,25 @@ impl Engine {
     }
 
     /// Post-disambiguation token readings per sentence (oracle diff helper).
+    /// Returns no sentences on model failure. Use [`Self::try_analyze`] for errors.
     pub fn analyze(&self, text: &str) -> Vec<AnalyzedSentence> {
         self.pipeline.analyze(text, true)
     }
 
     /// Raw token readings (tagged, before disambiguation).
+    /// Returns no sentences on model failure. Use [`Self::try_analyze_raw`] for errors.
     pub fn analyze_raw(&self, text: &str) -> Vec<AnalyzedSentence> {
         self.pipeline.analyze(text, false)
+    }
+
+    /// Like [`Self::analyze`], reporting model read failures.
+    pub fn try_analyze(&self, text: &str) -> Result<Vec<AnalyzedSentence>> {
+        self.pipeline.try_analyze(text, true)
+    }
+
+    /// Like [`Self::analyze_raw`], reporting model read failures.
+    pub fn try_analyze_raw(&self, text: &str) -> Result<Vec<AnalyzedSentence>> {
+        self.pipeline.try_analyze(text, false)
     }
 
     /// Like [`Engine::check`] but with per-call options (HTTP server).
@@ -766,6 +778,48 @@ mod tests {
         let result = engine.check("First sentence. Second one!").unwrap();
         assert_eq!(result.sentences.len(), 2);
         assert!(result.sentences[0].text.trim_end().ends_with('.'));
+    }
+
+    #[test]
+    fn chunker_errors_reach_analysis_and_both_sentence_loops() {
+        use std::fs;
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/en/models");
+        if !lt_data::fs::exists(models.join("en-pos-maxent.bin")) {
+            return;
+        }
+        let mut engine = Engine::builder(Lang::En).unwrap().build().unwrap();
+        let tmp = std::env::temp_dir().join(format!("lt-check-restore-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        for name in ["en-token.bin", "en-pos-maxent.bin", "en-chunker.bin"] {
+            fs::copy(models.join(name), tmp.join(name)).unwrap();
+        }
+        let manifest = lt_chunk::model::index::build(&tmp, &tmp).unwrap();
+        let chunker = lt_chunk::EnglishChunker::load_with_index(&tmp, &tmp, &manifest).unwrap();
+        std::sync::Arc::get_mut(&mut engine.pipeline)
+            .unwrap()
+            .english_chunker = Some(chunker);
+        fs::write(tmp.join("pos.model"), []).unwrap();
+        fs::remove_file(tmp.join("en-pos-maxent.bin")).unwrap();
+        let text = "This is a test. ";
+        assert!(matches!(engine.try_analyze(text), Err(CoreError::Data(_))));
+        assert!(matches!(
+            engine.try_analyze_raw(text),
+            Err(CoreError::Data(_))
+        ));
+        for count in [1, 20] {
+            assert!(matches!(
+                engine.check(&text.repeat(count)),
+                Err(CoreError::Data(_))
+            ));
+        }
+        fs::copy(
+            models.join("en-pos-maxent.bin"),
+            tmp.join("en-pos-maxent.bin"),
+        )
+        .unwrap();
+        assert!(engine.check(text).unwrap().matches.is_empty());
+        drop(engine);
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
