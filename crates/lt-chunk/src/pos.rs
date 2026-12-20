@@ -118,7 +118,7 @@ const SUFFIX_LENGTH: usize = 4;
 /// no `dictionary` artifact, so suffix/prefix features always fire).
 ///
 /// The token-dependent features are built once per position (`PosPieces`);
-/// the tag-history features (`p`/`t`/`pp`/`t2`) are added per beam candidate
+/// the tag-history features (`t`/`t2`) are added per beam candidate
 /// from the outcome indices.
 pub(crate) struct PosPieces {
     w: String,
@@ -179,19 +179,10 @@ pub(crate) fn pos_pieces(index: usize, tokens: &[String]) -> PosPieces {
     }
 }
 
-pub(crate) fn pos_static(pieces: &PosPieces, sink: &mut FeatureSink<'_>) {
+fn pos_static(index: usize, pieces: &PosPieces, sink: &mut FeatureSink<'_>) {
     for f in &pieces.static_features {
         sink.push(f);
     }
-}
-
-pub(crate) fn pos_dynamic(
-    sink: &mut FeatureSink<'_>,
-    model: &GenericModel,
-    pieces: &PosPieces,
-    preds: &[u32],
-    index: usize,
-) {
     sink.push(&pieces.w);
     if index >= 1 {
         if index >= 2 {
@@ -204,6 +195,10 @@ pub(crate) fn pos_dynamic(
     if let Some(nn) = &pieces.nn {
         sink.push(nn);
     }
+}
+
+pub(crate) fn pos_dynamic(sink: &mut FeatureSink<'_>, model: &GenericModel, preds: &[u32]) {
+    let index = preds.len();
     if index >= 1 {
         sink.push2("t=", model.outcome(preds[index - 1]));
         if index >= 2 {
@@ -243,25 +238,14 @@ pub fn pos_tag(
     tokens: &[String],
 ) -> Vec<String> {
     let pieces: Vec<PosPieces> = (0..tokens.len()).map(|i| pos_pieces(i, tokens)).collect();
-    let static_ids: Vec<Vec<u32>> = {
-        let mut sink = FeatureSink::new(model);
-        let mut ids = Vec::with_capacity(tokens.len());
-        for p in &pieces {
-            sink.clear();
-            pos_static(p, &mut sink);
-            ids.push(sink.ids.clone());
-        }
-        ids
-    };
-    let context = |i: usize, _toks: &[String], preds: &[u32], sink: &mut FeatureSink<'_>| {
-        sink.clear();
-        sink.ids.extend_from_slice(&static_ids[i]);
-        pos_dynamic(sink, model, &pieces[i], preds, i);
+    let prefix = |i: usize, sink: &mut FeatureSink<'_>| pos_static(i, &pieces[i], sink);
+    let context = |_: usize, preds: &[u32], sink: &mut FeatureSink<'_>| {
+        pos_dynamic(sink, model, preds);
     };
     let valid = |i: usize, toks: &[String], outcomes: &[u32], out: u32| {
         pos_valid(model, dict, i, toks, outcomes, out)
     };
-    let sequences = beam::best_sequences(1, 3, tokens, model, &context, &valid);
+    let sequences = beam::best_sequences(1, 3, tokens, model, prefix, &context, &valid);
     sequences
         .into_iter()
         .next()

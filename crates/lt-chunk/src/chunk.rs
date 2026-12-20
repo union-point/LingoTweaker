@@ -92,14 +92,14 @@ pub(crate) fn chunk_static_ids(pieces: &ChunkPieces, sink: &mut FeatureSink<'_>)
 }
 
 /// Outcome-dependent chunk features (the `p_*` group); `preds` are the
-/// outcome indices chosen so far (length == `i`).
+/// last two outcome indices, or fewer at the start of the sentence.
 pub(crate) fn chunk_dynamic(
     sink: &mut FeatureSink<'_>,
     model: &GenericModel,
     pieces: &ChunkPieces,
     preds: &[u32],
-    i: usize,
 ) {
+    let i = preds.len();
     let p_2 = if i < 2 {
         "p_2=bos".to_string()
     } else {
@@ -158,24 +158,13 @@ fn chunk_valid(model: &GenericModel, outcomes: &[u32], outcome: u32) -> bool {
 /// provides the previous predictions (`p_1`, `p_2` features).
 pub fn chunk(model: &GenericModel, toks: &[TokenTag]) -> Vec<String> {
     let pieces: Vec<ChunkPieces> = (0..toks.len()).map(|i| chunk_pieces(i, toks)).collect();
-    let static_ids: Vec<Vec<u32>> = {
-        let mut sink = FeatureSink::new(model);
-        let mut ids = Vec::with_capacity(toks.len());
-        for p in &pieces {
-            sink.clear();
-            chunk_static_ids(p, &mut sink);
-            ids.push(sink.ids.clone());
-        }
-        ids
-    };
-    let context = |i: usize, _toks: &[TokenTag], preds: &[u32], sink: &mut FeatureSink<'_>| {
-        sink.clear();
-        sink.ids.extend_from_slice(&static_ids[i]);
-        chunk_dynamic(sink, model, &pieces[i], preds, i);
+    let prefix = |i: usize, sink: &mut FeatureSink<'_>| chunk_static_ids(&pieces[i], sink);
+    let context = |i: usize, preds: &[u32], sink: &mut FeatureSink<'_>| {
+        chunk_dynamic(sink, model, &pieces[i], preds);
     };
     let valid =
         |_i: usize, _t: &[TokenTag], outcomes: &[u32], out: u32| chunk_valid(model, outcomes, out);
-    let sequences = beam::best_sequences(1, 10, toks, model, &context, &valid);
+    let sequences = beam::best_sequences(1, 10, toks, model, prefix, &context, &valid);
     sequences
         .into_iter()
         .next()
