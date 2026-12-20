@@ -549,3 +549,431 @@ fn word_coherency_matches_java() {
     );
     assert_eq!(matches[0].suggestions[0].value, "оффлайн");
 }
+
+fn assert_repair(ru: &Engine, text: &str, original: &str, expected: &str) {
+    let matches = ru.check(text).unwrap().matches;
+    let m = matches
+        .iter()
+        .find(|m| &text[m.range.start..m.range.end] == original)
+        .unwrap_or_else(|| panic!("{text}: {matches:?}"));
+    assert_eq!(
+        m.suggestions.first().map(|s| s.value.as_str()),
+        Some(expected),
+        "{text}: {m:?}"
+    );
+    assert_eq!(
+        m.suggestions.iter().filter(|s| s.value == expected).count(),
+        1
+    );
+    assert!(m.suggestions.len() <= 5);
+}
+
+#[test]
+fn russian_context_selects_case_per_occurrence() {
+    let _guard = engine_guard();
+    let Some(data) = data_dir() else {
+        return;
+    };
+    let ru = Engine::builder(Lang::Ru)
+        .unwrap()
+        .data_dir(data)
+        .build()
+        .unwrap();
+    for (text, target) in [
+        ("В новой версой появились функции.", "версии"),
+        ("Мы работаем над новой версой программы.", "версией"),
+        ("Для новой версой нужен тест.", "версии"),
+        ("Установили новую версой.", "версию"),
+        ("С выходом новой версой исправили ошибку.", "версии"),
+        ("Готово. 🙂 Для новой версой нужен тест.", "версии"),
+    ] {
+        assert_repair(&ru, text, "версой", target);
+        let control = text.replace("версой", target);
+        assert!(ru.check(&control).unwrap().matches.is_empty(), "{control}");
+    }
+    let text = "Мы работаем над новой версой и ищем ошибки в старой версой.";
+    let fixes: Vec<_> = ru
+        .check(text)
+        .unwrap()
+        .matches
+        .into_iter()
+        .filter(|m| m.rule_id == "MORFOLOGIK_RULE_RU_RU")
+        .map(|m| m.suggestions[0].value.clone())
+        .collect();
+    assert_eq!(fixes, ["версией", "версии"]);
+    // The stock dictionary ignores all-caps tokens. Keep this behaviour.
+    assert!(ru
+        .check("Для новой ВЕРСОЙ нужен тест.")
+        .unwrap()
+        .matches
+        .is_empty());
+    assert_repair(&ru, "Вресии вышли.", "Вресии", "Версии");
+    assert_repair(
+        &ru,
+        "В общей коллекцие есть книги.",
+        "коллекцие",
+        "коллекции",
+    );
+    assert_repair(
+        &ru,
+        "К соседному дому ведёт тропа.",
+        "соседному",
+        "соседнему",
+    );
+}
+
+#[test]
+fn active_grammar_repairs_keep_their_spans() {
+    let _guard = engine_guard();
+    let Some(data) = data_dir() else {
+        return;
+    };
+    let ru = Engine::builder(Lang::Ru)
+        .unwrap()
+        .data_dir(data)
+        .build()
+        .unwrap();
+    for (text, old, fix) in [
+        ("Мы идёт домой.", "Мы идёт", "Мы идём"),
+        ("Мы идёт в театр «Глобус».", "Мы идёт", "Мы идём"),
+        ("После «Гамлета» мы идёт домой.", "мы идёт", "мы идём"),
+        ("Они спит мало.", "Они спит", "Они спят"),
+        (
+            "Перед входим в зал стоит охрана.",
+            "Перед входим",
+            "Перед входом",
+        ),
+        ("Уже поздно. Мы идёт домой.", "Мы идёт", "Мы идём"),
+        ("Я видишь берег.", "Я видишь", "Я вижу"),
+        ("Ты работают здесь?", "Ты работают", "Ты работаешь"),
+        (
+            "С выходим новой версии исправили ошибку.",
+            "С выходим",
+            "С выходом",
+        ),
+        ("С приходим весны потеплело.", "С приходим", "С приходом"),
+        ("У входим в зал стоит охрана.", "У входим", "У входа"),
+        ("Это новый книга.", "новый книга", "новая книга"),
+        ("Мы оплатили за проезд.", "оплатили за", "оплатили"),
+        (
+            "Вопреки мнения врача он уехал.",
+            "Вопреки мнения",
+            "Вопреки мнению",
+        ),
+        ("При свет лампы он читал.", "При свет", "При свете"),
+        ("К окном подлетела птица.", "К окном", "К окну"),
+    ] {
+        assert_repair(&ru, text, old, fix);
+    }
+    for text in [
+        "Мы выходим из дома.",
+        "С новой вербой всё в порядке.",
+        "Мы встретились с Верой.",
+        "С выходом новой версии исправили баг с оплатой.",
+        "С Верой мы выходим из дома.",
+        "Мы идём домой.",
+        "Ты работаешь здесь?",
+        "У дома стояли люди.",
+        "К окну подлетела птица.",
+        "К Вере зашли друзья.",
+    ] {
+        let matches = ru.check(text).unwrap().matches;
+        assert!(matches.is_empty(), "{text}: {matches:?}");
+    }
+    for (text, rule) in [
+        ("Под вода.", "PREP_POD_And_NOUN"),
+        ("Вдали виднелись красивые ёлка.", "Unify_Adj_NN_gender"),
+        ("На их участке хорошая врач.", "Unify_Adj_NN_gender"),
+    ] {
+        let matches = ru.check(text).unwrap().matches;
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.rule_id == rule && m.suggestions.is_empty()),
+            "{text}: {matches:?}"
+        );
+    }
+    for text in [
+        "«С выходим новой версии»",
+        "Реплика: «Мы идёт домой».",
+        "«Мы идёт. Мы идёт домой».",
+        "Реплика: «Он сказал „Мы идёт домой“».",
+        "Реплика: \"Мы идёт домой\".",
+        "С трём знакомым.",
+        "С нами выходим на улицу.",
+    ] {
+        for m in ru.check(text).unwrap().matches {
+            assert!(
+                !m.suggestions
+                    .iter()
+                    .any(|s| matches!(s.value.as_str(), "С выходом" | "Мы идём")),
+                "{m:?}"
+            );
+        }
+    }
+    for (text, id) in [
+        ("Мы идёт домой.", "RU_VERB_CONJUGATION"),
+        ("С выходим новой версии исправили ошибку.", "Verb_and_PREP"),
+        ("В новой версой появились функции.", "MORFOLOGIK_RULE_RU_RU"),
+    ] {
+        let options = EngineOptions {
+            disabled_rules: vec![id.into()],
+            ..Default::default()
+        };
+        assert!(!ru
+            .check_with_options(text, &options)
+            .unwrap()
+            .matches
+            .iter()
+            .any(|m| m.rule_id == id));
+    }
+    let options = EngineOptions {
+        disabled_categories: vec!["GRAMMAR".into(), "TYPOS".into()],
+        ..Default::default()
+    };
+    let result = ru
+        .check_with_options("Мы идёт домой. В новой версой появились функции.", &options)
+        .unwrap();
+    assert!(result.matches.is_empty(), "{:?}", result.matches);
+}
+
+#[test]
+fn interacting_corrections_survive_either_edit_order() {
+    let _guard = engine_guard();
+    let Some(data) = data_dir() else {
+        return;
+    };
+    let ru = Engine::builder(Lang::Ru)
+        .unwrap()
+        .data_dir(data)
+        .build()
+        .unwrap();
+    for (text, a, b) in [
+        (
+            "С выходим новой версой исправили баг с оплатой.",
+            ("С выходим", "С выходом"),
+            ("версой", "версии"),
+        ),
+        (
+            "с выходим новой версой исправили баг с оплатой",
+            ("с выходим", "с выходом"),
+            ("версой", "версии"),
+        ),
+        (
+            "Для школьная коллекцие нужны образцы.",
+            ("Для школьная", "Для школьной"),
+            ("коллекцие", "коллекции"),
+        ),
+        (
+            "В последном сообщенеи есть ошибка.",
+            ("последном", "последнем"),
+            ("сообщенеи", "сообщении"),
+        ),
+        (
+            "Мы обсудили последную версой текста.",
+            ("последную", "последнюю"),
+            ("версой", "версию"),
+        ),
+    ] {
+        for ((old, fix), (other, remaining)) in [(a, b), (b, a)] {
+            assert_repair(&ru, text, old, fix);
+            let interim = text.replace(old, fix);
+            assert_repair(&ru, &interim, other, remaining);
+            let repaired = interim.replace(other, remaining);
+            let unexpected: Vec<_> = ru
+                .check(&repaired)
+                .unwrap()
+                .matches
+                .into_iter()
+                .filter(|m| m.rule_id != "UPPERCASE_SENTENCE_START")
+                .collect();
+            assert!(unexpected.is_empty(), "{repaired}: {unexpected:?}");
+        }
+    }
+    for id in ["MORFOLOGIK_RULE_RU_RU", "Verb_and_PREP"] {
+        let options = EngineOptions {
+            disabled_rules: vec![id.into()],
+            ..Default::default()
+        };
+        let matches = ru
+            .check_with_options("С выходим новой версой исправили баг с оплатой.", &options)
+            .unwrap()
+            .matches;
+        assert!(!matches.iter().any(|m| m.rule_id == id));
+    }
+}
+
+#[test]
+fn only_jointly_valid_repair_stays_one_spelling_match() {
+    let _guard = engine_guard();
+    let Some(data) = data_dir() else {
+        return;
+    };
+    let ru = Engine::builder(Lang::Ru)
+        .unwrap()
+        .data_dir(data)
+        .build()
+        .unwrap();
+    for (text, old, fix) in [
+        (
+            "В новый версиии есть поиск.",
+            "новый версиии",
+            "новой версии",
+        ),
+        (
+            "В новый версиии есть поиск «Факт».",
+            "новый версиии",
+            "новой версии",
+        ),
+        (
+            "Под старый деревомм стоит скамья.",
+            "старый деревомм",
+            "старым деревом",
+        ),
+        (
+            "Он гордится новый фотографие.",
+            "новый фотографие",
+            "новой фотографией",
+        ),
+    ] {
+        assert_repair(&ru, text, old, fix);
+        let corrected = text.replace(old, fix);
+        assert!(
+            ru.check(&corrected).unwrap().matches.is_empty(),
+            "{corrected}"
+        );
+    }
+    let text = "В новый версиии есть поиск.";
+    for options in [
+        EngineOptions {
+            disabled_categories: vec!["GRAMMAR".into()],
+            ..Default::default()
+        },
+        EngineOptions {
+            disabled_rules: vec!["Unify_Adj_NN_gender".into()],
+            ..Default::default()
+        },
+        EngineOptions {
+            enabled_only: true,
+            enabled_rules: vec!["MORFOLOGIK_RULE_RU_RU".into()],
+            ..Default::default()
+        },
+    ] {
+        let ms = ru.check_with_options(text, &options).unwrap().matches;
+        assert_eq!(ms.len(), 1, "{ms:?}");
+        assert_eq!(&text[ms[0].range.start..ms[0].range.end], "версиии");
+    }
+}
+
+#[test]
+fn a_question_after_a_greeting_is_not_a_comparison() {
+    let _guard = engine_guard();
+    let Some(ru) = engine_with_rules(&["Comma_before_kak", "POZHALUJSTA"]) else {
+        return;
+    };
+    for question in [
+        "Привет, как дела?",
+        "Здравствуйте, как дети?",
+        "Добрый день, как жизнь?",
+    ] {
+        assert!(ru.check(question).unwrap().matches.is_empty(), "{question}");
+    }
+    for (text, rule) in [
+        ("Извивалась, как верёвка.", "Comma_before_kak"),
+        ("Привет как дела?", "POZHALUJSTA"),
+    ] {
+        assert!(
+            ru.check(text)
+                .unwrap()
+                .matches
+                .iter()
+                .any(|m| m.rule_id == rule),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn confidence_and_spans_are_bounded() {
+    let _guard = engine_guard();
+    let Some(ru) = engine_with_rules(&["MORFOLOGIK_RULE_RU_RU"]) else {
+        return;
+    };
+    for (text, old, new) in [
+        ("Мы встре тили соседей.", "встре тили", "встретили"),
+        ("На столе всё впорядке.", "впорядке", "в порядке"),
+        ("Это ко-гда.", "ко-гда", "когда"),
+        ("Слёза на щеке.", "Слёза", "Слеза"),
+        (
+            "До административно- или иных.",
+            "административно-",
+            "административно",
+        ),
+        (
+            "Владение информацийй помогает.",
+            "информацийй",
+            "информацией",
+        ),
+        ("В пруду плавают утк.", "утк", "утки"),
+        ("Вдали виден осторв.", "осторв", "остров"),
+        (
+            "Преподавать русский инострацам сложно.",
+            "инострацам",
+            "иностранцам",
+        ),
+        (
+            "Эта линия расчитана на мощность.",
+            "расчитана",
+            "рассчитана",
+        ),
+        ("Мы встретились на летномм фестивале.", "летномм", "летнем"),
+        ("Они любовались природй.", "природй", "природой"),
+    ] {
+        assert_repair(&ru, text, old, new);
+    }
+    for control in [
+        "Мама мыла ра́му.",
+        "Я люблю кoшку.",
+        "Ёлка.",
+        "По-русски.",
+        "🙂 AБ12",
+        "Владение информацией помогает.",
+    ] {
+        assert!(ru.check(control).unwrap().matches.is_empty(), "{control}");
+    }
+
+    let sure = ru.check("В новой версой появились функции.").unwrap();
+    assert_eq!(sure.matches[0].suggestions.len(), 1);
+    let ambiguous = ru.check("Мы работаем над новой версой программы.").unwrap();
+    assert!((2..=5).contains(&ambiguous.matches[0].suggestions.len()));
+
+    // At the work limit, keep the detection even if retrieval abstains.
+    let date = ru.check("Мы поехали 7 окт 2020 года.").unwrap();
+    assert_eq!(date.matches.len(), 1);
+    assert!(date.matches[0].suggestions.is_empty());
+    for word in ["цщъфщыэую".to_owned(), "з".repeat(128)] {
+        let text = format!("Это {word}.");
+        let ms = ru.check(&text).unwrap().matches;
+        assert_eq!(ms.len(), 1);
+        assert!(ms[0].suggestions.is_empty(), "{ms:?}");
+    }
+    // The base rule already ignores tokens beyond its maximum length.
+    assert!(ru.check(&"з".repeat(4096)).unwrap().matches.is_empty());
+    let text = (0..72)
+        .map(|i| format!("абракадабрщ{}ж", char::from_u32(0x430 + i % 32).unwrap()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let first = ru.check(&text).unwrap().matches;
+    assert_eq!(first.len(), 72);
+    let second = ru.check(&text).unwrap().matches;
+    assert_eq!(first.len(), second.len());
+    for (i, (a, b)) in first.iter().zip(second).enumerate() {
+        assert_eq!(a.range, b.range);
+        assert!(a
+            .suggestions
+            .iter()
+            .map(|v| &v.value)
+            .eq(b.suggestions.iter().map(|v| &v.value)));
+        assert!(a.suggestions.len() <= if i < 32 { 5 } else { 0 });
+    }
+}
