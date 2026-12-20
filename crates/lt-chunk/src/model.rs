@@ -326,12 +326,17 @@ impl GenericModel {
     /// constant cancels out but is kept for faithfulness. `sums` is filled
     /// with the normalized probabilities (len == num outcomes).
     pub fn eval_ids(&self, ids: &[u32], sums: &mut [f64]) {
-        let n = self.outcome_labels.len();
-        debug_assert_eq!(sums.len(), n);
-        let prior = -(1.0 / n as f64).ln();
-        for s in sums.iter_mut() {
-            *s = prior;
-        }
+        self.prior(sums);
+        self.vote(ids, sums);
+        Self::normalize(sums);
+    }
+
+    pub(crate) fn prior(&self, sums: &mut [f64]) {
+        debug_assert_eq!(sums.len(), self.num_outcomes());
+        sums.fill(-(1.0 / self.num_outcomes() as f64).ln());
+    }
+
+    pub(crate) fn vote(&self, ids: &[u32], sums: &mut [f64]) {
         if let Some(index) = &self.index {
             index.add(ids, sums);
         } else {
@@ -346,6 +351,9 @@ impl GenericModel {
                 }
             }
         }
+    }
+
+    pub(crate) fn normalize(sums: &mut [f64]) {
         let mut normal = 0.0;
         for s in sums.iter_mut() {
             *s = s.exp();

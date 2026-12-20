@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const MODELS: [(&str, &str); 3] = [
     ("en-token.bin", "token.model"),
@@ -28,12 +28,12 @@ fn encode(model: &GenericModel) -> (Vec<u32>, Vec<u8>) {
     let mut buckets = vec![Vec::new(); (n / 4).next_power_of_two()];
     // A small negative filter avoids I/O on absent features. The low
     // bits address the bucket, so use the high bits for its bit mask.
-    let mut bytes = vec![0u8; buckets.len()];
+    let mut bytes = vec![0u8; 4 * buckets.len()];
     for id in 0..n {
         let label = model.pred_index.key(id as u32);
         let h = hash(label);
         let slot = h & (buckets.len() - 1);
-        bytes[slot] |= 1 << (h >> 29);
+        bytes[slot * 4 + (h >> 30)] |= 1 << ((h >> 27) & 7);
         buckets[slot].push(id);
     }
     let mut offsets = Vec::with_capacity(buckets.len() + 1);
@@ -88,7 +88,7 @@ pub fn build(dir: &Path, out: &Path) -> Option<Vec<u8>> {
 
 type Entry = ([u8; 32], [u8; 32], Vec<String>, Vec<u32>);
 
-/// A fixed number of direct-mapped buckets bounds growth on long-running
+/// Two ways per set avoid thrashing between colliding buckets on long-running
 /// servers. Predicate IDs encode bucket and record position so an eviction
 /// between feature generation and evaluation cannot invalidate an ID.
 struct Page {
@@ -101,13 +101,13 @@ pub(super) struct Index {
     masks: Vec<u8>,
     source: PathBuf,
     entry: &'static str,
-    state: Mutex<Reader>,
-}
-
-struct Reader {
+    #[cfg(unix)]
     file: File,
-    pages: Vec<Page>,
-    restored: Option<Vec<u8>>,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
+    // Independent locks let concurrent readers work on unrelated buckets.
+    pages: Vec<Mutex<[Page; 2]>>,
+    restored: OnceLock<Vec<u8>>,
 }
 
 impl Index {
@@ -126,19 +126,21 @@ impl Index {
         }
         let n = offsets.len().checked_sub(1)?;
         if !n.is_power_of_two()
-            || offsets[0] as usize != n
+            || offsets[0] as usize != 4 * n
             || !offsets.is_sorted()
             || u64::from(offsets[n]) != file.metadata().ok()?.len()
         {
             return None;
         }
-        let mut masks = vec![0; n];
+        let mut masks = vec![0; n * 4];
         file.rewind().ok()?;
         file.read_exact(&mut masks).ok()?;
-        let pages = (0..2048)
-            .map(|_| Page {
-                number: usize::MAX,
-                data: Vec::new(),
+        let pages = (0..512)
+            .map(|_| {
+                Mutex::new(std::array::from_fn(|_| Page {
+                    number: usize::MAX,
+                    data: Vec::new(),
+                }))
             })
             .collect();
         Some(Self {
@@ -146,60 +148,74 @@ impl Index {
             masks,
             source,
             entry,
-            state: Mutex::new(Reader {
-                file,
-                pages,
-                restored: None,
-            }),
+            #[cfg(unix)]
+            file,
+            #[cfg(not(unix))]
+            file: Mutex::new(file),
+            pages,
+            restored: OnceLock::new(),
         })
     }
 
-    fn page<'a>(&self, reader: &'a mut Reader, bucket: usize) -> &'a [u8] {
-        let i = bucket % reader.pages.len();
-        let page = &mut reader.pages[i];
+    fn page(&self, bucket: usize) -> MutexGuard<'_, [Page; 2]> {
+        let mut set = self.pages[bucket % self.pages.len()].lock().unwrap();
+        if set[0].number == bucket {
+            return set;
+        }
+        set.swap(0, 1);
+        let page = &mut set[0];
         if page.number != bucket {
             let start = self.offsets[bucket];
             let end = self.offsets[bucket + 1];
-            page.data.resize((end - start) as usize, 0);
-            if reader.restored.is_none() {
+            let len = (end - start) as usize;
+            if page.data.capacity() < len {
+                page.data.clear();
+                page.data.reserve_exact(len);
+            }
+            page.data.resize(len, 0);
+            if self.restored.get().is_none() {
                 #[cfg(unix)]
                 let read = {
                     use std::os::unix::fs::FileExt;
-                    reader.file.read_exact_at(&mut page.data, u64::from(start))
+                    self.file.read_exact_at(&mut page.data, u64::from(start))
                 };
                 #[cfg(not(unix))]
-                let read = reader
-                    .file
-                    .seek(std::io::SeekFrom::Start(u64::from(start)))
-                    .and_then(|_| reader.file.read_exact(&mut page.data));
+                let read = {
+                    let mut file = self.file.lock().unwrap();
+                    file.seek(std::io::SeekFrom::Start(u64::from(start)))
+                        .and_then(|_| file.read_exact(&mut page.data))
+                };
                 if read.is_err() {
                     // The build cache is disposable. Reconstruct its stable
                     // offsets from the source if the open file fails.
-                    let zip = ModelFile::load(&self.source).expect("lost model and build cache");
-                    let model =
-                        GenericModel::read(&zip.entries[self.entry]).expect("validated model");
-                    let (offsets, data) = encode(&model);
-                    assert_eq!(self.offsets, offsets, "model changed during use");
-                    reader.restored = Some(data);
+                    self.restored.get_or_init(|| {
+                        let zip =
+                            ModelFile::load(&self.source).expect("lost model and build cache");
+                        let model =
+                            GenericModel::read(&zip.entries[self.entry]).expect("validated model");
+                        let (offsets, data) = encode(&model);
+                        assert_eq!(self.offsets, offsets, "model changed during use");
+                        data
+                    });
                 }
             }
-            if let Some(restored) = &reader.restored {
+            if let Some(restored) = self.restored.get() {
                 page.data
                     .copy_from_slice(&restored[start as usize..end as usize]);
             }
             page.number = bucket;
         }
-        &page.data
+        set
     }
 
     pub(super) fn id(&self, label: &str) -> Option<u32> {
         let h = hash(label);
-        let bucket = h & (self.masks.len() - 1);
-        if self.masks[bucket] & (1 << (h >> 29)) == 0 {
+        let bucket = h & (self.offsets.len() - 2);
+        if self.masks[bucket * 4 + (h >> 30)] & (1 << ((h >> 27) & 7)) == 0 {
             return None;
         }
-        let mut reader = self.state.lock().unwrap();
-        let mut data = self.page(&mut reader, bucket);
+        let page = self.page(bucket);
+        let mut data = page[0].data.as_slice();
         let mut pos = 0;
         while !data.is_empty() {
             let len = u16::from_le_bytes([data[0], data[1]]) as usize;
@@ -215,9 +231,9 @@ impl Index {
     }
 
     pub(super) fn add(&self, ids: &[u32], sums: &mut [f64]) {
-        let mut reader = self.state.lock().unwrap();
         for &id in ids {
-            let data = &self.page(&mut reader, (id >> 14) as usize)[(id & 16383) as usize..];
+            let page = self.page((id >> 14) as usize);
+            let data = &page[0].data[(id & 16383) as usize..];
             let len = u16::from_le_bytes([data[0], data[1]]) as usize;
             let count = u16::from_le_bytes([data[2], data[3]]) as usize;
             for vote in data[4 + len..][..10 * count].as_chunks::<10>().0 {
@@ -313,7 +329,34 @@ mod tests {
                 let first = b.pred_id(a.pred_index.key(0)).unwrap();
                 b.eval_ids(&[first, j, j], &mut y);
                 assert_eq!(x, y);
+                b.prior(&mut y);
+                b.vote(&[first, j], &mut y);
+                b.vote(&[j], &mut y);
+                GenericModel::normalize(&mut y);
+                assert_eq!(x, y);
             }
+        }
+        #[cfg(unix)]
+        {
+            let model = &indexed.pos_model;
+            let reference = &ordinary.pos_model;
+            std::fs::write(out.join("pos.model"), b"").unwrap();
+            std::thread::scope(|scope| {
+                for worker in 0..4 {
+                    scope.spawn(move || {
+                        let mut expected = vec![0.; reference.num_outcomes()];
+                        let mut actual = expected.clone();
+                        for i in (worker..4096).step_by(4) {
+                            let label = reference.pred_index.key(i);
+                            let id = model.pred_id(label).unwrap();
+                            model.eval_ids(&[id], &mut actual);
+                            reference.eval_ids(&[i], &mut expected);
+                            assert_eq!(expected, actual);
+                        }
+                    });
+                }
+            });
+            assert!(model.index.as_ref().unwrap().restored.get().is_some());
         }
         drop(indexed);
         std::fs::write(out.join("token.model"), b"invalid index").unwrap();
