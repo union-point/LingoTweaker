@@ -373,6 +373,16 @@ const KOI8R_HIGH: [(u8, char); 128] = [
     (0xFF, '\u{042A}'),
 ];
 
+// The KOI8-R table covers the high half in byte order. Spelling search
+// calls this once per visited arc, so avoid constructing a one-byte String.
+fn decode_koi8r(b: u8) -> char {
+    if b < 0x80 {
+        b as char
+    } else {
+        KOI8R_HIGH[(b - 0x80) as usize].1
+    }
+}
+
 impl Charset {
     pub fn from_info_name(name: &str) -> Option<Self> {
         let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
@@ -404,22 +414,7 @@ impl Charset {
     pub fn decode(self, bytes: &[u8]) -> Cow<'_, str> {
         match self {
             Charset::Utf8 => String::from_utf8_lossy(bytes),
-            Charset::Koi8R => Cow::Owned(
-                bytes
-                    .iter()
-                    .map(|&b| {
-                        if b < 0x80 {
-                            b as char
-                        } else {
-                            KOI8R_HIGH
-                                .iter()
-                                .find(|(byte, _)| *byte == b)
-                                .map(|(_, c)| *c)
-                                .unwrap_or(b as char)
-                        }
-                    })
-                    .collect(),
-            ),
+            Charset::Koi8R => Cow::Owned(bytes.iter().copied().map(decode_koi8r).collect()),
             Charset::Iso885915 | Charset::Iso88591 | Charset::Iso88592 | Charset::Iso88597 => {
                 let overrides = self.overrides();
                 Cow::Owned(
@@ -444,6 +439,7 @@ impl Charset {
             Charset::Utf8 => std::str::from_utf8(bytes)
                 .ok()
                 .and_then(|s| s.chars().next()),
+            Charset::Koi8R => bytes.last().copied().map(decode_koi8r),
             _ => bytes
                 .last()
                 .map(|&b| self.decode(&[b]).chars().next().unwrap_or('?')),
@@ -533,6 +529,14 @@ mod tests {
     #[test]
     fn koi8r_round_trips_russian() {
         let cs = Charset::Koi8R;
+        for b in 0..=u8::MAX {
+            let expected = KOI8R_HIGH
+                .iter()
+                .find(|(k, _)| *k == b)
+                .map_or(b as char, |(_, c)| *c);
+            assert_eq!(cs.decode_one(&[b]), Some(expected));
+            assert_eq!(cs.decode(&[b]), expected.to_string());
+        }
         let text = "ёЁабвгдежзийклмнопрстуфхцчшщъыьэюяАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ";
         let bytes = cs.encode(text).unwrap();
         assert_eq!(bytes[0], 0xA3); // ё
