@@ -1,7 +1,8 @@
 //! Port of `AbstractWordCoherencyRule` / English `WordCoherencyRule`
 //! (`EN_WORD_COHERENCY`): do not mix two admitted spellings within one text.
 
-use std::collections::{HashMap, HashSet};
+use lt_core::compact::StringTable;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ const SV_DESCRIPTION: &str =
 const SV_CATEGORY_NAME: &str = "Diverse";
 const RU_RULE_ID: &str = "RU_WORD_COHERENCY";
 const RU_DESCRIPTION: &str = "Единообразное написание слов с более чем одним допустимым написанием";
-const RU_ROOT_RULE_ID: &str = "RU_WORD_ROOT_REPEAT";
+pub(crate) const RU_ROOT_RULE_ID: &str = "RU_WORD_ROOT_REPEAT";
 const RU_ROOT_DESCRIPTION: &str = "Повтор однокоренных слов";
 const RU_CATEGORY_NAME: &str = "Общие правила";
 const FA_RULE_ID: &str = "FA_WORD_COHERENCY";
@@ -61,7 +62,9 @@ enum CoherencyLang {
 
 pub struct WordCoherencyRule {
     /// both directions: each variant maps to the other ones
-    word_map: HashMap<String, HashSet<String>>,
+    word_map: StringTable<Option<u32>>,
+    // Head-linked lists of the alternate spellings (word id, next link).
+    variants: Vec<(u32, Option<u32>)>,
     rule_id: &'static str,
     description: &'static str,
     short_message: Option<&'static str>,
@@ -173,7 +176,8 @@ impl WordCoherencyRule {
     }
 
     fn load(data_dir: &Path, path: &str, lang: CoherencyLang) -> Self {
-        let mut word_map: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut word_map = StringTable::default();
+        let mut variants = Vec::new();
         let text = lt_data::fs::read_to_string(data_dir.join(path)).unwrap_or_default();
         for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
@@ -183,14 +187,12 @@ impl WordCoherencyRule {
             if parts.len() != 2 {
                 continue;
             }
-            word_map
-                .entry(parts[0].to_string())
-                .or_default()
-                .insert(parts[1].to_string());
-            word_map
-                .entry(parts[1].to_string())
-                .or_default()
-                .insert(parts[0].to_string());
+            for (word, other) in [(parts[0], parts[1]), (parts[1], parts[0])] {
+                let id = word_map.intern(other, None);
+                let head = word_map.get_or_insert(word, None);
+                variants.push((id, *head));
+                *head = Some((variants.len() - 1) as u32);
+            }
         }
         let (rule_id, description, short_message, category_name) = match lang {
             CoherencyLang::English => (RULE_ID, DESCRIPTION, None, CATEGORY_NAME),
@@ -215,6 +217,7 @@ impl WordCoherencyRule {
         };
         Self {
             word_map,
+            variants,
             rule_id,
             description,
             short_message,
@@ -364,9 +367,13 @@ impl WordCoherencyRule {
                             rule_matches.push(m);
                         }
                         break;
-                    } else if let Some(should_not_appear) = self.word_map.get(&token) {
-                        for word in should_not_appear {
-                            should_not_appear_word.insert(word.clone(), token.clone());
+                    } else if let Some(&head) = self.word_map.get(&token) {
+                        let mut link = head;
+                        while let Some(index) = link {
+                            let (id, next) = self.variants[index as usize];
+                            should_not_appear_word
+                                .insert(self.word_map.key(id).to_string(), token.clone());
+                            link = next;
                         }
                     }
                 }

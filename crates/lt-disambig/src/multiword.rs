@@ -3,6 +3,7 @@
 //! ignore-spelling flags, and the `removePreviousTags` hybrid-disambiguator
 //! transformation.
 
+use lt_core::compact::StringTable;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -16,19 +17,21 @@ use lt_core::{AnalyzedSentence, AnalyzedToken, AnalyzedTokenReadings, Result};
 pub const TAG_FOR_NOT_ADDING_TAGS: &str = "_NONE_";
 const MAX_TOKENS_IN_MULTIWORD: usize = 20;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy)]
 struct ChunkEntry {
-    tag: String,
-    original: String,
+    tag: u32,
+    // The original spelling is itself always a key in this table.
+    original: u32,
 }
 
 pub struct MultiWordChunker {
     /// first token (with spaces in the entry) → max token count
-    space_start: HashMap<String, usize>,
-    space_full: HashMap<String, ChunkEntry>,
+    space_start: StringTable<usize>,
+    tags: StringTable<()>,
+    space_full: StringTable<ChunkEntry>,
     /// first character (no-space entries) → max concatenated length
     nospace_start: HashMap<String, usize>,
-    nospace_full: HashMap<String, ChunkEntry>,
+    nospace_full: StringTable<ChunkEntry>,
     add_ignore_spelling: bool,
     remove_previous_tags: bool,
     #[allow(dead_code)]
@@ -47,10 +50,11 @@ impl MultiWordChunker {
         let text = lt_data::fs::read_to_string(path).map_err(|e| {
             lt_core::CoreError::Data(format!("cannot read {}: {e}", path.display()))
         })?;
-        let mut space_start: HashMap<String, usize> = HashMap::new();
-        let mut space_full: HashMap<String, ChunkEntry> = HashMap::new();
+        let mut space_start = StringTable::default();
+        let mut tags = StringTable::default();
+        let mut space_full: StringTable<ChunkEntry> = StringTable::default();
         let mut nospace_start: HashMap<String, usize> = HashMap::new();
-        let mut nospace_full: HashMap<String, ChunkEntry> = HashMap::new();
+        let mut nospace_full: StringTable<ChunkEntry> = StringTable::default();
         // Java `MultiWordChunker.loadWords`: a `#separatorRegExp=...` line
         // changes the separator regexp (Spanish/French use `[\t;]`); the
         // default is a tab.
@@ -114,9 +118,9 @@ impl MultiWordChunker {
                 let mut variants = vec![original.clone()];
                 let existing = |variant: &str| -> bool {
                     if contains_space {
-                        space_full.contains_key(variant)
+                        space_full.contains(variant)
                     } else {
-                        nospace_full.contains_key(variant)
+                        nospace_full.contains(variant)
                     }
                 };
                 // Java `getTokenLettercaseVariants`: a variant is only added
@@ -135,21 +139,23 @@ impl MultiWordChunker {
                         variants.push(first_cap);
                     }
                 }
+                let table = if contains_space {
+                    &mut space_full
+                } else {
+                    &mut nospace_full
+                };
+                let tag = tags.intern(&tag, ());
+                let original = table.intern(&original, ChunkEntry { tag, original: 0 });
+                let entry = ChunkEntry { tag, original };
                 for variant in variants {
+                    *table.get_or_insert(&variant, entry) = entry;
                     if contains_space {
                         let count = variant.split(' ').count();
                         let first = variant.split(' ').next().unwrap_or("").to_string();
-                        let slot = space_start.entry(first).or_insert(0);
+                        let slot = space_start.get_or_insert(&first, 0);
                         if *slot < count {
                             *slot = count;
                         }
-                        space_full.insert(
-                            variant.clone(),
-                            ChunkEntry {
-                                tag: tag.clone(),
-                                original: original.to_string(),
-                            },
-                        );
                     } else {
                         let first_char = variant.chars().next().unwrap_or('\0').to_string();
                         let len = variant.chars().count();
@@ -157,19 +163,13 @@ impl MultiWordChunker {
                         if *slot < len {
                             *slot = len;
                         }
-                        nospace_full.insert(
-                            variant.clone(),
-                            ChunkEntry {
-                                tag: tag.clone(),
-                                original: original.to_string(),
-                            },
-                        );
                     }
                 }
             }
         }
 
         Ok(Self {
+            tags,
             space_start,
             space_full,
             nospace_start,
@@ -183,10 +183,11 @@ impl MultiWordChunker {
     /// A chunker with no entries (used when the data file is missing).
     pub fn load_empty(add_ignore_spelling: bool, remove_previous_tags: bool) -> Self {
         Self {
-            space_start: HashMap::new(),
-            space_full: HashMap::new(),
+            tags: StringTable::default(),
+            space_start: StringTable::default(),
+            space_full: StringTable::default(),
             nospace_start: HashMap::new(),
-            nospace_full: HashMap::new(),
+            nospace_full: StringTable::default(),
             add_ignore_spelling,
             remove_previous_tags,
             default_tag: None,
@@ -224,26 +225,16 @@ impl MultiWordChunker {
                     if !is_ws[j] {
                         key.push_str(&tokens[j]);
                         if let Some(entry) = self.space_full.get(&key) {
-                            if entry.tag != TAG_FOR_NOT_ADDING_TAGS {
+                            let tag = self.tags.key(entry.tag);
+                            let original = self.space_full.key(entry.original);
+                            if tag != TAG_FOR_NOT_ADDING_TAGS {
                                 if final_len == i {
                                     // Java `setAndAnnotate`: plain tag, no
                                     // `<TAG>`/`</TAG>` markers
-                                    self.set_annotate(sentence, j, &entry.tag, &entry.original);
+                                    self.set_annotate(sentence, j, tag, original);
                                 } else {
-                                    self.add_reading(
-                                        sentence,
-                                        i,
-                                        &entry.tag,
-                                        &entry.original,
-                                        false,
-                                    );
-                                    self.add_reading(
-                                        sentence,
-                                        final_len,
-                                        &entry.tag,
-                                        &entry.original,
-                                        true,
-                                    );
+                                    self.add_reading(sentence, i, tag, original, false);
+                                    self.add_reading(sentence, final_len, tag, original, true);
                                 }
                             }
                             if self.add_ignore_spelling {
@@ -276,22 +267,24 @@ impl MultiWordChunker {
                 {
                     key.push_str(&tokens[j]);
                     if let Some(entry) = self.nospace_full.get(&key) {
-                        if entry.tag != TAG_FOR_NOT_ADDING_TAGS {
+                        let tag = self.tags.key(entry.tag);
+                        let original = self.nospace_full.key(entry.original);
+                        if tag != TAG_FOR_NOT_ADDING_TAGS {
                             if i == j {
                                 // Java `isLowPriorityTag`: the NPCN000 chunk
                                 // tag is not added to a token that already
                                 // has a real reading (`hasReading() &&
                                 // !isPosTagUnknown()`)
                                 let tr = &sentence.tokens[i];
-                                if entry.tag != "NPCN000"
+                                if tag != "NPCN000"
                                     || tr.readings.is_empty()
                                     || tr.is_pos_tag_unknown
                                 {
-                                    self.set_annotate(sentence, i, &entry.tag, &entry.original);
+                                    self.set_annotate(sentence, i, tag, original);
                                 }
                             } else {
-                                self.add_reading(sentence, i, &entry.tag, &entry.original, false);
-                                self.add_reading(sentence, j, &entry.tag, &entry.original, true);
+                                self.add_reading(sentence, i, tag, original, false);
+                                self.add_reading(sentence, j, tag, original, true);
                             }
                         }
                         if self.add_ignore_spelling {

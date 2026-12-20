@@ -2,6 +2,7 @@
 //! `CompoundRule` (`EN_COMPOUNDS`): compounds listed in `compounds.txt` must
 //! not be written as separate words.
 
+use lt_core::compact::StringTable;
 use std::collections::{HashMap, HashSet};
 
 use crate::en::spelling::SpellingRule;
@@ -35,11 +36,15 @@ fn dashes_re() -> &'static regex::Regex {
 
 /// `CompoundRuleData`: the sets loaded from `compounds.txt`.
 pub struct CompoundData {
-    incorrect: HashSet<String>,
-    joined: HashSet<String>,
+    incorrect: StringTable<CompoundForms>,
     joined_lowercase: HashSet<String>,
-    dash: HashSet<String>,
     has_digit_patterns: bool,
+}
+
+#[derive(Default)]
+struct CompoundForms {
+    joined: bool,
+    dash: bool,
 }
 
 impl CompoundData {
@@ -54,10 +59,8 @@ impl CompoundData {
         expand: &dyn Fn(&str) -> Vec<String>,
     ) -> Result<Self> {
         let mut data = Self {
-            incorrect: HashSet::new(),
-            joined: HashSet::new(),
+            incorrect: StringTable::default(),
             joined_lowercase: HashSet::new(),
-            dash: HashSet::new(),
             has_digit_patterns: false,
         };
         for path in paths {
@@ -102,31 +105,16 @@ impl CompoundData {
             Some('+') | Some('*') | Some('?') | Some('$') => &exp_line[..exp_line.len() - 1],
             _ => exp_line,
         };
-        match exp_line.chars().last() {
-            Some('+') => {
-                self.joined.insert(stem.to_string());
-            }
-            Some('*') => {
-                self.dash.insert(stem.to_string());
-            }
-            Some('?') => {
-                self.joined.insert(stem.to_string());
-                self.joined_lowercase.insert(stem.to_string());
-            }
-            Some('$') => {
-                self.joined.insert(stem.to_string());
-                self.dash.insert(stem.to_string());
-                self.joined_lowercase.insert(stem.to_string());
-            }
-            _ => {
-                self.joined.insert(stem.to_string());
-                self.dash.insert(stem.to_string());
-            }
+        let forms = self.incorrect.get_or_insert(stem, CompoundForms::default());
+        forms.joined |= !exp_line.ends_with('*');
+        forms.dash |= !exp_line.ends_with(['+', '?']);
+        if exp_line.ends_with(['?', '$']) {
+            self.joined_lowercase.insert(stem.to_string());
         }
         if stem.contains("\\d") {
             self.has_digit_patterns = true;
         }
-        self.incorrect.insert(stem.to_string());
+
         Ok(())
     }
 }
@@ -754,24 +742,22 @@ impl CompoundRule {
                         .data
                         .incorrect
                         .contains(&digit_regexp(&string_to_check));
-                if !self.data.incorrect.contains(&string_to_check) && !digits_hit {
+                let forms = self.data.incorrect.get(&string_to_check);
+                if forms.is_none() && !digits_hit {
                     continue;
                 }
                 let atr = &prev_tokens[string_to_token[&string_to_check]];
                 let mut msg: Option<&str> = None;
                 let mut replacement: Vec<String> = Vec::new();
-                if self.data.dash.contains(&string_to_check) && !orig_string_to_check.contains(' ')
-                {
+                if forms.is_some_and(|f| f.dash) && !orig_string_to_check.contains(' ') {
                     // It is already joined
                     break;
                 }
-                if self.data.dash.contains(&string_to_check) || digits_hit {
+                if forms.is_some_and(|f| f.dash) || digits_hit {
                     replacement.push(orig_string_to_check.replace(' ', "-"));
                     msg = Some(self.config.with_hyphen_message);
                 }
-                if is_not_all_uppercase(&orig_string_to_check)
-                    && self.data.joined.contains(&string_to_check)
-                {
+                if is_not_all_uppercase(&orig_string_to_check) && forms.is_some_and(|f| f.joined) {
                     let uncapitalize_mid_words = self
                         .data
                         .joined_lowercase
@@ -1037,11 +1023,11 @@ mod tests {
         let data = CompoundData::from_path(&dir.join("en/words/compounds.txt")).unwrap();
         // `an-other+`: joined suggestion only, no hyphen suggestion
         assert!(data.incorrect.contains("an other"));
-        assert!(data.joined.contains("an other"));
-        assert!(!data.dash.contains("an other"));
+        assert!(data.incorrect.get("an other").unwrap().joined);
+        assert!(!data.incorrect.get("an other").unwrap().dash);
         // `full-blown*`: hyphen suggestion only
         assert!(data.incorrect.contains("full blown"));
-        assert!(data.dash.contains("full blown"));
-        assert!(!data.joined.contains("full blown"));
+        assert!(data.incorrect.get("full blown").unwrap().dash);
+        assert!(!data.incorrect.get("full blown").unwrap().joined);
     }
 }
