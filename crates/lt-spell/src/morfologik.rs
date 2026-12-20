@@ -338,15 +338,21 @@ impl HMatrix {
     }
 }
 
-/// One node of the compact byte trie: `first_child`/`next_sibling` link
+/// One node of the compact byte trie: `first_child`/`more_siblings` link
 /// siblings in ascending label order, mirroring CFSA2 arc iteration.
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C, packed)]
 struct TrieNode {
     label: u8,
-    is_final: bool,
-    has_children: bool,
-    first_child: u32,
-    next_sibling: u32,
+    child_and_flags: u32,
+}
+
+impl TrieNode {
+    const FINAL: u32 = 1;
+    const MORE: u32 = 2;
+    fn first_child(self) -> usize {
+        (self.child_and_flags >> 2) as usize
+    }
 }
 
 /// How a queried byte sequence relates to a dictionary automaton
@@ -370,77 +376,48 @@ pub struct ByteTrie {
     nodes: Vec<TrieNode>,
 }
 
-#[derive(Default)]
-struct BuildNode {
-    label: u8,
-    is_final: bool,
-    children: Vec<u32>,
-    child_labels: Vec<u8>,
-}
-
 impl ByteTrie {
     pub fn build(sequences: &[Vec<u8>]) -> Self {
-        let mut build: Vec<BuildNode> = vec![BuildNode::default()];
-        for seq in sequences {
-            let mut node = 0usize;
-            for &b in seq {
-                let pos = build[node].child_labels.partition_point(|&l| l < b);
-                let child =
-                    if pos < build[node].child_labels.len() && build[node].child_labels[pos] == b {
-                        build[node].children[pos]
-                    } else {
-                        let new_id = build.len() as u32;
-                        build.push(BuildNode {
-                            label: b,
-                            is_final: false,
-                            children: Vec::new(),
-                            child_labels: Vec::new(),
-                        });
-                        build[node].child_labels.insert(pos, b);
-                        build[node].children.insert(pos, new_id);
-                        new_id
-                    };
-                node = child as usize;
+        // Sorted suffixes with the same next byte form a contiguous group.
+        // Emit those sibling arcs directly, without constructing a second,
+        // pointer-heavy tree or allocating child lists at every prefix.
+        let mut sorted: Vec<_> = sequences.iter().map(Vec::as_slice).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut nodes = Vec::with_capacity(1 + sorted.iter().map(|s| s.len()).sum::<usize>());
+        nodes.push(TrieNode::default());
+        let mut pending = vec![(0, 0, sorted.as_slice())];
+        while let Some((parent, depth, group)) = pending.pop() {
+            let mut rest = group;
+            if rest.first().is_some_and(|s| s.len() == depth) {
+                nodes[parent].child_and_flags |= TrieNode::FINAL;
+                rest = &rest[1..];
             }
-            build[node].is_final = true;
+            if !rest.is_empty() {
+                nodes[parent].child_and_flags |=
+                    u32::try_from(nodes.len() as u64 * 4).expect("trie too large");
+            }
+            while let Some(first) = rest.first() {
+                let label = first[depth];
+                let end = rest.partition_point(|s| s[depth] == label);
+                let (children, tail) = rest.split_at(end);
+                pending.push((nodes.len(), depth + 1, children));
+                nodes.push(TrieNode {
+                    label,
+                    child_and_flags: if tail.is_empty() { 0 } else { TrieNode::MORE },
+                });
+                rest = tail;
+            }
         }
-        let mut trie = ByteTrie {
-            nodes: Vec::with_capacity(build.len()),
-        };
-        trie.nodes.push(TrieNode::default());
-        trie.flatten(&build, 0, 0);
-        trie
+        nodes.shrink_to_fit();
+        Self { nodes }
     }
 
-    fn flatten(&mut self, build: &[BuildNode], build_index: usize, trie_id: u32) {
-        let children: Vec<(u8, bool, usize)> = build[build_index]
-            .children
-            .iter()
-            .map(|&child| {
-                let child = child as usize;
-                (build[child].label, build[child].is_final, child)
-            })
-            .collect();
-        let mut child_ids = Vec::with_capacity(children.len());
-        for (label, is_final, child) in &children {
-            let id = self.nodes.len() as u32;
-            self.nodes.push(TrieNode {
-                label: *label,
-                is_final: *is_final,
-                has_children: !build[*child].children.is_empty(),
-                first_child: 0,
-                next_sibling: 0,
-            });
-            child_ids.push(id);
-        }
-        if !child_ids.is_empty() {
-            self.nodes[trie_id as usize].first_child = child_ids[0];
-            for pair in child_ids.windows(2) {
-                self.nodes[pair[0] as usize].next_sibling = pair[1];
-            }
-        }
-        for (index, &(_, _, child)) in children.iter().enumerate() {
-            self.flatten(build, child, child_ids[index]);
+    fn next_arc(&self, arc: usize) -> usize {
+        if self.nodes[arc].child_and_flags & TrieNode::MORE != 0 {
+            arc + 1
+        } else {
+            0
         }
     }
 }
@@ -481,14 +458,14 @@ impl DictSource {
     fn first_arc(&self, node: usize) -> usize {
         match self {
             DictSource::Fsa(fsa) => fsa.first_arc(node),
-            DictSource::Trie(trie) => trie.nodes[node].first_child as usize,
+            DictSource::Trie(trie) => trie.nodes[node].first_child(),
         }
     }
 
     fn next_arc(&self, arc: usize) -> usize {
         match self {
             DictSource::Fsa(fsa) => fsa.next_arc(arc),
-            DictSource::Trie(trie) => trie.nodes[arc].next_sibling as usize,
+            DictSource::Trie(trie) => trie.next_arc(arc),
         }
     }
 
@@ -502,14 +479,14 @@ impl DictSource {
     fn is_arc_final(&self, arc: usize) -> bool {
         match self {
             DictSource::Fsa(fsa) => fsa.is_arc_final(arc),
-            DictSource::Trie(trie) => trie.nodes[arc].is_final,
+            DictSource::Trie(trie) => trie.nodes[arc].child_and_flags & TrieNode::FINAL != 0,
         }
     }
 
     fn is_arc_terminal(&self, arc: usize) -> bool {
         match self {
             DictSource::Fsa(fsa) => fsa.is_arc_terminal(arc),
-            DictSource::Trie(trie) => !trie.nodes[arc].has_children,
+            DictSource::Trie(trie) => trie.nodes[arc].first_child() == 0,
         }
     }
 
@@ -530,12 +507,12 @@ impl DictSource {
                 fsa.arc_by_label(node, label)
             }
             DictSource::Trie(trie) => {
-                let mut arc = trie.nodes[node].first_child as usize;
+                let mut arc = trie.nodes[node].first_child();
                 while arc != 0 {
                     if trie.nodes[arc].label == label {
                         return arc;
                     }
-                    arc = trie.nodes[arc].next_sibling as usize;
+                    arc = trie.next_arc(arc);
                 }
                 0
             }
@@ -1821,5 +1798,37 @@ mod tests {
                 .unwrap()
                 .support_run_on_words
         );
+    }
+}
+
+#[cfg(test)]
+mod compact_trie_tests {
+    use super::*;
+    #[test]
+    fn duplicate_and_prefix_entries_keep_sorted_siblings() {
+        let lines = ["ё", "ant", "an", "and", "ant", "🙂", "bee"];
+        let source = DictSource::from_lines(&lines.map(|s| s.as_bytes().to_vec()));
+        for word in lines {
+            assert_eq!(
+                source.match_sequence(word.as_bytes()).0,
+                SequenceMatch::Exact
+            );
+        }
+        assert_eq!(
+            source.match_sequence(b"a").0,
+            SequenceMatch::SequenceIsPrefix
+        );
+        assert_eq!(
+            source.match_sequence(b"beeX").0,
+            SequenceMatch::AutomatonHasPrefix
+        );
+        assert_eq!(source.match_sequence(b"C").0, SequenceMatch::NoMatch);
+        let a = source.arc_by_label(source.root(), b'a');
+        let an = source.arc_by_label(source.end_node(a), b'n');
+        assert!(source.is_arc_final(an));
+        let d = source.first_arc(source.end_node(an));
+        let t = source.next_arc(d);
+        assert_eq!((source.arc_label(d), source.arc_label(t)), (b'd', b't'));
+        assert_eq!(source.next_arc(t), 0);
     }
 }
