@@ -35,6 +35,7 @@ mod br;
 mod ca;
 mod comma_whitespace;
 mod compound;
+mod correction;
 mod crh;
 mod da;
 mod dash;

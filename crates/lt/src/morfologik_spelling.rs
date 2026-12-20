@@ -103,6 +103,9 @@ pub struct MorfologikSpellerConfig {
 
 pub struct MorfologikSpellingRule {
     config: MorfologikSpellerConfig,
+    /// Keep detection and compound repairs here, but let the language
+    /// pipeline retrieve single-token replacements with their evidence.
+    pub defer_suggestions: bool,
     /// the binary dictionary alone (`FindSuggestionsFilter`)
     binary_speller: MorfologikSpeller,
     speller1: MultiSpeller,
@@ -161,6 +164,7 @@ impl MorfologikSpellingRule {
         let mut rule = Self {
             config,
             binary_speller,
+            defer_suggestions: false,
             speller1,
             speller2,
             speller3,
@@ -263,6 +267,21 @@ impl MorfologikSpellingRule {
             return !word.starts_with('-');
         }
         self.speller1.is_misspelled(word)
+    }
+
+    pub(crate) fn tier(&self, tier: u8) -> &MultiSpeller {
+        match tier {
+            1 => &self.speller1,
+            2 => &self.speller2,
+            3 => &self.speller3,
+            _ => unreachable!("invalid Morfologik tier"),
+        }
+    }
+
+    pub(crate) fn allowed(&self, word: &str) -> bool {
+        !self.is_prohibited(word)
+            && !self.is_prohibited(&word.to_lowercase())
+            && !self.is_no_suggest_word(word)
     }
 
     fn is_prohibited(&self, word: &str) -> bool {
@@ -762,7 +781,7 @@ impl MorfologikSpellingRule {
             .as_ref()
             .map(|m| m.suggestions.clone())
             .unwrap_or_default();
-        if !prevent_further_suggestions {
+        if !prevent_further_suggestions && !self.defer_suggestions {
             let mut joined = Vec::new();
             let cached = self.calc_speller_suggestions_cached(&clean_word);
             for suggestion in cached.iter() {
