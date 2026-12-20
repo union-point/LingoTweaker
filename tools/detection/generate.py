@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the language-detection fixtures from the vendored `data/` tree.
 
-Two artefacts, both derived (never hand-edited) so they stay reproducible:
+Three artefacts, all derived (never hand-edited) so they stay reproducible:
 
 1. `crates/lt-core/tests/fixtures/detection_corpus.json` — authentic per-language
    sentences taken from the `<example>` elements in `data/*/rules/grammar.xml`.
@@ -25,6 +25,9 @@ Two artefacts, both derived (never hand-edited) so they stay reproducible:
    a statistical model reports its Scandinavian source languages with high
    confidence, so it is decided by this list instead.
 
+3. `crates/lt/assets/common_words.tsv.gz` — sorted word-to-language index for
+   corroborating short statistical predictions, built from common_words.txt.
+
 Run from the repository root:
 
     python3 tools/detection/generate.py
@@ -37,6 +40,7 @@ network — `tools/detection/fetch_wikipedia.py` is the step that fills the cach
 from __future__ import annotations
 
 import argparse
+import gzip
 import html.entities
 import json
 import pathlib
@@ -48,6 +52,7 @@ from collections import defaultdict
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
 CORPUS_OUT = REPO_ROOT / "crates" / "lt-core" / "tests" / "fixtures" / "detection_corpus.json"
+WORDS_OUT = REPO_ROOT / "crates/lt/assets/common_words.tsv.gz"
 MARKERS_OUT = DATA_DIR / "nrd" / "detection" / "markers.txt"
 
 # Fallback source for the languages no grammar file can supply: authentic
@@ -340,6 +345,21 @@ def collect_corpus_words(corpus: dict[str, dict[str, list[str]]]) -> set[str]:
     return words
 
 
+def common_words_index() -> bytes:
+    """One row per lowercase token. Keep all languages, including shared words."""
+    languages: dict[str, set[str]] = defaultdict(set)
+    for path in DATA_DIR.glob("*/words/common_words.txt"):
+        code = path.parent.parent.name
+        for line in path.read_text(encoding="utf-8").splitlines():
+            word = line.strip().lower()
+            if word.isalpha():
+                languages[word].add(code)
+    return "".join(
+        f"{word}\t{' '.join(sorted(codes))}\n"
+        for word, codes in sorted(languages.items())
+    ).encode("utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -363,12 +383,16 @@ def main() -> int:
     markers = derive_nordum_markers(collect_corpus_words(corpus))
     markers_text = "\n".join(markers) + "\n"
 
+    words = common_words_index()
     if args.check:
         stale = []
         if not CORPUS_OUT.exists() or CORPUS_OUT.read_text(encoding="utf-8") != corpus_json:
             stale.append(str(CORPUS_OUT.relative_to(REPO_ROOT)))
         if not MARKERS_OUT.exists() or MARKERS_OUT.read_text(encoding="utf-8") != markers_text:
             stale.append(str(MARKERS_OUT.relative_to(REPO_ROOT)))
+        # gzip headers and compression can vary across Python/zlib versions.
+        if not WORDS_OUT.exists() or gzip.decompress(WORDS_OUT.read_bytes()) != words:
+            stale.append(str(WORDS_OUT.relative_to(REPO_ROOT)))
         if stale:
             print("out of date: " + ", ".join(stale), file=sys.stderr)
             return 1
@@ -380,6 +404,8 @@ def main() -> int:
     MARKERS_OUT.parent.mkdir(parents=True, exist_ok=True)
     MARKERS_OUT.write_text(markers_text, encoding="utf-8")
 
+    WORDS_OUT.write_bytes(gzip.compress(words, compresslevel=9, mtime=0))
+    print(f"words    {WORDS_OUT.relative_to(REPO_ROOT)}")
     print(f"corpus   {CORPUS_OUT.relative_to(REPO_ROOT)}")
     print(f"         {len(corpus)} languages, {total} sentences (cap {args.cap}/bucket)")
     fallback = sorted(lang for lang, source in sources.items() if source != "grammar.xml")

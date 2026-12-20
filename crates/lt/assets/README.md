@@ -73,3 +73,22 @@ Regenerating it means re-running `tools/detection/fetch_wikipedia.py --purpose
 training` and then `tools/detection/train_discriminator.py`; the tool records the
 sha256 of every corpus file it trained against in `metrics.json`, so a model and
 the data it came from can always be matched up.
+
+## `common_words.tsv.gz`
+
+Generate this index with `python3 tools/detection/generate.py` at the repository
+root. Use `--check` to compare the decompressed rows against the source lists.
+The uncompressed TSV has SHA-256
+`b7d9268fa486ba29daac0ddea68e9ab12ecfe68e87422368d62fb679bc01e079`.
+
+The inputs are the vendored LanguageTool `data/*/words/common_words.txt` files.
+See `data/manifest.json` for their upstream paths, checksums and licence metadata,
+and `THIRD_PARTY_NOTICES.md` for attribution. The generated index contains
+195,071 lowercase alphabetic words from 27 nonempty lists. Each sorted row has
+one word, a tab and all its space-separated language codes. Shared words
+contribute equally to each listed language.
+
+Native and Wasm builds embed the same compressed bytes. The first eligible
+short prediction that clears the statistical thresholds inflates the index
+once. No pack or network access is needed. A language without a list cannot
+win a short-text vote, and missing lists can make a shared word appear unique.
