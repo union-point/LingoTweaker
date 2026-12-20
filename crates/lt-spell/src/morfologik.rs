@@ -251,6 +251,41 @@ pub struct CandidateData {
     pub distance: i32,
 }
 
+/// Deterministic work limits for an opt-in search. Shared by all
+/// replacement variants and dictionaries in a tier. Counts raw results
+/// (including duplicates), before sorting and output conversions.
+#[derive(Debug)]
+pub struct SearchBudget {
+    arcs: usize,
+    results: usize,
+    variants: usize,
+}
+
+impl SearchBudget {
+    pub fn new(arcs: usize, results: usize, variants: usize) -> Self {
+        Self {
+            arcs,
+            results,
+            variants,
+        }
+    }
+
+    fn unlimited() -> Self {
+        Self::new(usize::MAX, usize::MAX, usize::MAX)
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.arcs == 0 || self.results == 0
+    }
+
+    fn push(&mut self, out: &mut Vec<CandidateData>, item: CandidateData) {
+        if self.results > 0 {
+            self.results -= 1;
+            out.push(item);
+        }
+    }
+}
+
 /// morfologik `Speller.HMatrix`: edit-distance band.
 #[derive(Debug, Clone)]
 struct HMatrix {
@@ -766,43 +801,51 @@ impl Speller {
 
     /// morfologik `Speller.findReplacementCandidates`.
     pub fn find_replacement_candidates(&self, word: &str) -> Vec<CandidateData> {
-        self.find_replacement_candidates_inner(word, false)
+        self.search(word, false, &mut SearchBudget::unlimited())
     }
 
     /// morfologik `Speller.findSimilarWordCandidates` (includes dictionary words).
     pub fn find_similar_word_candidates(&self, word: &str) -> Vec<CandidateData> {
-        self.find_replacement_candidates_inner(word, true)
+        self.search(word, true, &mut SearchBudget::unlimited())
     }
 
-    fn find_replacement_candidates_inner(
+    /// Search with caller-provided limits. Set `even_if_word_in_dictionary`
+    /// for the same valid-word search as `find_similar_word_candidates`.
+    pub fn search(
         &self,
         word: &str,
         even_if_word_in_dictionary: bool,
+        budget: &mut SearchBudget,
     ) -> Vec<CandidateData> {
         let word = apply_replacements(word, &self.meta.input_conversion);
         let mut candidates: Vec<CandidateData> = Vec::new();
-        if !word.is_empty()
+        if !budget.exhausted()
+            && !word.is_empty()
             && word.chars().count() < MAX_WORD_LENGTH
             && (!self.is_in_dictionary(&word) || even_if_word_in_dictionary)
         {
             let mut words_to_check: Vec<String> = Vec::new();
             if !self.replacements_the_rest.is_empty() && word.chars().count() > 1 {
-                for word_checked in self.get_all_replacements(&word, 0, 0) {
+                for word_checked in self.get_all_replacements(&word, 0, 0, budget.variants) {
+                    if budget.exhausted() {
+                        break;
+                    }
+                    budget.variants -= 1;
                     if self.is_in_dictionary(&word_checked) {
-                        candidates.push(self.candidate(word_checked.clone(), 0));
+                        budget.push(&mut candidates, self.candidate(word_checked.clone(), 0));
                     } else {
                         let lower = word_checked.to_lowercase();
                         let upper = word_checked.to_uppercase();
                         if self.is_in_dictionary(&lower) {
-                            candidates.push(self.candidate(lower.clone(), 0));
+                            budget.push(&mut candidates, self.candidate(lower.clone(), 0));
                         }
                         if self.is_in_dictionary(&upper) {
-                            candidates.push(self.candidate(upper, 0));
+                            budget.push(&mut candidates, self.candidate(upper, 0));
                         }
                         if lower.chars().count() > 1 {
                             let first_upper = initial_uppercase(&lower);
                             if self.is_in_dictionary(&first_upper) {
-                                candidates.push(self.candidate(first_upper, 0));
+                                budget.push(&mut candidates, self.candidate(first_upper, 0));
                             }
                         }
                     }
@@ -815,7 +858,7 @@ impl Speller {
             let mut i = 1;
             for word_checked in &words_to_check {
                 i += 1;
-                if i > UPPER_SEARCH_LIMIT {
+                if budget.exhausted() || i > UPPER_SEARCH_LIMIT {
                     break;
                 }
                 let word_chars: Vec<char> = word_checked.chars().collect();
@@ -843,6 +886,7 @@ impl Speller {
                     effect_ed: effect_edit_distance,
                     candidate: &mut candidate_buf,
                     out: std::mem::take(&mut candidates),
+                    budget,
                 };
                 search.find_repl(0, self.source.root(), &[], 0, 0, -1, None, '\0');
                 candidates = search.out;
@@ -908,7 +952,16 @@ impl Speller {
     }
 
     /// morfologik `Speller.getAllReplacements`.
-    fn get_all_replacements(&self, s: &str, from_index: usize, level: i32) -> Vec<String> {
+    fn get_all_replacements(
+        &self,
+        s: &str,
+        from_index: usize,
+        level: i32,
+        limit: usize,
+    ) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut replaced = Vec::new();
         if level > MAX_RECURSION_LEVEL {
             replaced.push(s.to_string());
@@ -969,8 +1022,12 @@ impl Speller {
                         s,
                         index + selected_chars.len(),
                         level + 1,
+                        limit - replaced.len(),
                     ));
                     found = true;
+                }
+                if replaced.len() == limit {
+                    break;
                 }
                 let rep_chars: Vec<char> = rep.chars().collect();
                 // avoid unnecessary replacements
@@ -996,6 +1053,7 @@ impl Speller {
                     &new_sb.iter().collect::<String>(),
                     index + rep_chars.len(),
                     level + 1,
+                    limit - replaced.len(),
                 ));
             }
         }
@@ -1035,6 +1093,7 @@ struct Search<'a, 'm> {
     effect_ed: i32,
     candidate: &'m mut Vec<char>,
     out: Vec<CandidateData>,
+    budget: &'m mut SearchBudget,
 }
 
 impl Search<'_, '_> {
@@ -1205,6 +1264,10 @@ impl Search<'_, '_> {
     ) {
         let mut arc = self.speller.source.first_arc(node);
         while arc != 0 {
+            if self.budget.exhausted() {
+                return;
+            }
+            self.budget.arcs -= 1;
             // the byte prefix is at most one UTF-8 char wide; a stack buffer
             // avoids a heap allocation per visited arc
             let mut byte_buf = [0u8; 8];
@@ -1234,7 +1297,8 @@ impl Search<'_, '_> {
                             }
                             if dist <= self.effect_ed {
                                 let word = self.candidate_str(cand_index);
-                                self.out.push(self.speller.candidate(word, dist));
+                                self.budget
+                                    .push(&mut self.out, self.speller.candidate(word, dist));
                             }
                         }
                     }
@@ -1267,7 +1331,8 @@ impl Search<'_, '_> {
                             }
                             if dist <= self.effect_ed {
                                 let word = self.candidate_str(cand_index);
-                                self.out.push(self.speller.candidate(word, dist));
+                                self.budget
+                                    .push(&mut self.out, self.speller.candidate(word, dist));
                             }
                         }
                     }
@@ -1300,7 +1365,8 @@ impl Search<'_, '_> {
                         );
                         if dist <= self.effect_ed {
                             let word = self.candidate_str(cand_index);
-                            self.out.push(self.speller.candidate(word, dist));
+                            self.budget
+                                .push(&mut self.out, self.speller.candidate(word, dist));
                         }
                     }
                     if self.is_arc_not_terminal(arc, cand_index) {
@@ -1521,6 +1587,13 @@ impl MultiSpeller {
         0
     }
 
+    /// Default sources in merge order, for callers retaining candidate evidence.
+    pub fn default_spellers(&self) -> impl Iterator<Item = &Speller> {
+        self.default_dict_spellers
+            .iter()
+            .map(|&i| self.spellers[i].speller())
+    }
+
     pub fn get_weighted_suggestions_from_default_dicts(
         &self,
         word: &str,
@@ -1650,6 +1723,30 @@ mod tests {
     use lt_tagger::DictionaryInfo;
 
     use std::path::Path;
+
+    #[test]
+    fn bounded_search_stops_during_traversal() {
+        let info = DictionaryInfo::parse(
+            "fsa.dict.encoding=utf-8\nfsa.dict.speller.replacement-pairs=x abc\n",
+        )
+        .unwrap();
+        let lines: Vec<_> = ["abc", "cab", "car", "can", "cap", "cat"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        let speller = Speller::from_lines(&lines, SpellerMetadata::from_info(&info).unwrap(), 2);
+        let mut small = SearchBudget::new(1, 100, 4);
+        assert!(speller.search("cas", false, &mut small).is_empty());
+        assert!(small.exhausted());
+        let mut capped = SearchBudget::new(1000, 2, 4);
+        assert_eq!(speller.search("cas", false, &mut capped).len(), 2);
+        assert!(capped.exhausted());
+        assert_eq!(speller.get_all_replacements("xxxxxx", 0, 0, 3).len(), 3);
+        assert_eq!(
+            speller.search("car", true, &mut SearchBudget::new(1000, 100, 4)),
+            speller.find_similar_word_candidates("car")
+        );
+    }
 
     /// Java's `Speller.getFrequency` subtracts the range base from a signed
     /// `byte`, so the tl_PH entries with high-bit annotations
