@@ -47,3 +47,6 @@ unicode-normalization = "0.1"
 # version mirrors the workspace declaration in the root `Cargo.toml`, which this
 # crate cannot inherit because it is excluded from the workspace.
 fasttext-pure-rs = { version = "0.1", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(indexed_grammar)'] }

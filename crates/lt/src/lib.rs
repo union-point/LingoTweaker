@@ -552,7 +552,7 @@ impl EngineBuilder {
         // `Engine::grammar()`; the compiled rules and disambiguator own
         // their copies, so the payloads are dropped here and only the
         // original count is retained
-        pipeline.grammar.rules_loaded = pipeline.grammar.rules.len();
+        pipeline.grammar.rules_loaded += pipeline.grammar.rules.len();
         pipeline.grammar.rules = Vec::new();
         let pipeline = std::sync::Arc::new(pipeline);
         // `SuppressIfAnyRuleMatchesFilter` needs the assembled pipeline to run

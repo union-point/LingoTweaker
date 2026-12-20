@@ -39,7 +39,7 @@ pub struct CompiledRule {
     /// post-matching filter (P1.6); `args` resolved per match
     pub filter: Option<(Arc<dyn lt_pattern::RuleFilter>, String)>,
     /// `<antipattern>` sub-patterns (matches overlapping these are dropped)
-    pub antipatterns: Vec<Arc<pm::CompiledPattern>>,
+    pub antipatterns: rule_set::Antipatterns,
     /// `<regexp>` rules match the sentence text directly
     /// (LT `RegexPatternRule`)
     pub regex: Option<(fancy_regex::Regex, usize)>,
@@ -92,6 +92,9 @@ struct RepeatingMatch {
     match_data: Match,
 }
 
+mod rule_set;
+pub use rule_set::RuleSet;
+
 pub struct Pipeline {
     pub lang: Lang,
     /// `<unification>` equivalence definitions of grammar.xml/style.xml
@@ -100,7 +103,7 @@ pub struct Pipeline {
     /// English tagger (`None` for German engines)
     pub tagger: Option<Arc<lt_tagger::EnglishTagger>>,
     pub grammar: Grammar,
-    pub compiled_rules: Vec<Arc<CompiledRule>>,
+    pub compiled_rules: RuleSet,
     pub skipped_counts: SkippedCounts,
     /// (rule id, error) for rules that failed to compile or whose filter
     /// class is not in the registry
@@ -835,6 +838,15 @@ fn compile_rules(
     filters: &lt_pattern::FilterRegistry,
     enabled_rules: &[String],
 ) -> (Vec<Arc<CompiledRule>>, SkippedCounts, Vec<(String, String)>) {
+    compile_batch(grammar, filters, enabled_rules, None)
+}
+
+fn compile_batch(
+    grammar: &Grammar,
+    filters: &lt_pattern::FilterRegistry,
+    enabled_rules: &[String],
+    pool: Option<&mut pm::PatternCompiler>,
+) -> (Vec<Arc<CompiledRule>>, SkippedCounts, Vec<(String, String)>) {
     let mut compiled_rules = Vec::new();
     let mut skipped = SkippedCounts::default();
     let mut compile_failures: Vec<(String, String)> = Vec::new();
@@ -940,42 +952,44 @@ fn compile_rules(
         },
         Failed(String),
     }
-    let compile_pattern_rule = |rule: &lt_pattern::RuleDef| -> PatternResult {
-        let compiled = match lt_pattern::compile_patterns(
-            &rule.pattern.tokens,
-            rule.pattern.marker_start,
-            rule.pattern.marker_end,
-        ) {
-            Ok(mut c) => {
-                // `PatternRuleMatcher.testAllReadings` skips immunized
-                // tokens (antipatterns do not)
-                for pattern in &mut c {
-                    pattern.skip_immunized = true;
+    let compile_pattern_rule =
+        |rule: &lt_pattern::RuleDef, mut pool: Option<&mut pm::PatternCompiler>| -> PatternResult {
+            let p = &rule.pattern;
+            let compiled = match match pool.as_mut() {
+                Some(c) => c.compile(&p.tokens, p.marker_start, p.marker_end),
+                None => lt_pattern::compile_patterns(&p.tokens, p.marker_start, p.marker_end),
+            } {
+                Ok(mut c) => {
+                    // `PatternRuleMatcher.testAllReadings` skips immunized
+                    // tokens (antipatterns do not)
+                    for pattern in &mut c {
+                        pattern.skip_immunized = true;
+                    }
+                    c
                 }
-                c
+                Err(e) => return PatternResult::Failed(e),
+            };
+            let context_for_sure_match = compiled
+                .iter()
+                .map(pm::CompiledPattern::estimate_context_for_sure_match)
+                .max()
+                .unwrap_or(0);
+            let mut antipatterns = Vec::new();
+            for ap in &rule.antipatterns {
+                if let Some(c) = pool.as_mut() {
+                    antipatterns.extend_from_slice(c.antipattern(ap));
+                } else if let Ok(ps) =
+                    lt_pattern::compile_patterns(&ap.tokens, ap.marker_start, ap.marker_end)
+                {
+                    antipatterns.extend(ps.into_iter().map(Arc::new));
+                }
             }
-            Err(e) => return PatternResult::Failed(e),
+            PatternResult::Ok {
+                compiled,
+                antipatterns,
+                context_for_sure_match,
+            }
         };
-        let context_for_sure_match = compiled
-            .iter()
-            .map(pm::CompiledPattern::estimate_context_for_sure_match)
-            .max()
-            .unwrap_or(0);
-        let antipatterns: Vec<Arc<pm::CompiledPattern>> = rule
-            .antipatterns
-            .iter()
-            .filter_map(|ap| {
-                lt_pattern::compile_patterns(&ap.tokens, ap.marker_start, ap.marker_end).ok()
-            })
-            .flatten()
-            .map(Arc::new)
-            .collect();
-        PatternResult::Ok {
-            compiled,
-            antipatterns,
-            context_for_sure_match,
-        }
-    };
 
     // Compile the pattern rules in parallel (by far the most expensive
     // part of engine construction: thousands of regexes).
@@ -984,13 +998,17 @@ fn compile_rules(
         .enumerate()
         .filter_map(|(i, p)| matches!(p, Pending::Pattern { .. }).then_some(i))
         .collect();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
+    let threads = if pool.is_none() && pattern_positions.len() > 64 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+    } else {
+        1
+    };
     let mut pattern_results: Vec<Option<PatternResult>> =
         (0..pattern_positions.len()).map(|_| None).collect();
-    if threads > 1 && pattern_positions.len() > 64 {
+    if threads > 1 {
         let chunk_size = pattern_positions.len().div_ceil(threads);
         let pending_ref = &pending;
         std::thread::scope(|scope| {
@@ -1001,7 +1019,7 @@ fn compile_rules(
                     let results: Vec<PatternResult> = chunk
                         .iter()
                         .map(|&pos| match &pending_ref[pos] {
-                            Pending::Pattern { rule, .. } => compile_pattern_rule(rule),
+                            Pending::Pattern { rule, .. } => compile_pattern_rule(rule, None),
                             Pending::Regexp { .. } => unreachable!(),
                         })
                         .collect();
@@ -1018,9 +1036,10 @@ fn compile_rules(
             }
         });
     } else {
+        let mut pool = pool;
         for (slot, &pos) in pattern_positions.iter().enumerate() {
             if let Pending::Pattern { rule, .. } = &pending[pos] {
-                pattern_results[slot] = Some(compile_pattern_rule(rule));
+                pattern_results[slot] = Some(compile_pattern_rule(rule, pool.as_deref_mut()));
             }
         }
     }
@@ -1075,7 +1094,7 @@ fn compile_rules(
                     suggestion_suppress: rule.suggestion_suppress.clone(),
                     message_match_refs: rule.message_match_refs.clone(),
                     filter,
-                    antipatterns: Vec::new(),
+                    antipatterns: Vec::new().into(),
                     regex: Some((regex, mark)),
                     description: rule.name.clone().unwrap_or_default(),
                     issue_type: rule.issue_type.clone(),
@@ -1121,7 +1140,7 @@ fn compile_rules(
                             suggestion_suppress: rule.suggestion_suppress.clone(),
                             message_match_refs: rule.message_match_refs.clone(),
                             filter,
-                            antipatterns,
+                            antipatterns: antipatterns.into(),
                             regex: None,
                             description: rule.name.clone().unwrap_or_default(),
                             issue_type: rule.issue_type.clone(),
@@ -1148,6 +1167,79 @@ fn compile_rules(
     }
 
     (compiled_rules, skipped, compile_failures)
+}
+
+struct LoadedRules {
+    grammar: Grammar,
+    compiled_rules: RuleSet,
+    skipped_counts: SkippedCounts,
+    compile_failures: Vec<(String, String)>,
+    unify_config: lt_pattern::EquivalenceConfig,
+}
+
+/// Compile large grammars incrementally so the parsed XML tree never
+/// coexists in full with the compiled matcher and language models.
+fn load_rules(
+    paths: &[std::path::PathBuf],
+    filters: &lt_pattern::FilterRegistry,
+    enabled: &[String],
+    prepare: Option<fn(&mut Grammar)>,
+) -> Result<LoadedRules> {
+    let mut compiler = pm::PatternCompiler::default();
+    let mut compiled_rules = RuleSet::default();
+    let mut skipped = SkippedCounts::default();
+    let mut compile_failures = Vec::new();
+    let mut grammar = Grammar::default();
+    for (i, path) in paths.iter().enumerate() {
+        if i != 0 && !path.lt_exists() {
+            continue;
+        }
+        let mut consume = |batch: &mut Grammar, compiled_rules: &mut RuleSet| {
+            if i == 0 {
+                if let Some(prepare) = prepare {
+                    prepare(batch);
+                }
+            }
+            let (rules, counts, errors) =
+                compile_batch(batch, filters, enabled, Some(&mut compiler));
+            for rule in rules {
+                compiled_rules.push(rule);
+            }
+            compile_failures.extend(errors);
+            skipped.filters += counts.filters;
+            skipped.complex += counts.complex;
+            skipped.off_by_default += counts.off_by_default;
+            skipped.uncompilable += counts.uncompilable;
+        };
+        #[cfg(indexed_grammar)]
+        let index = if prepare.is_none() && i < 2 {
+            rule_set::load_index(path, &mut compiled_rules, &mut consume)
+        } else {
+            None
+        };
+        #[cfg(not(indexed_grammar))]
+        let index = None;
+        let g = match index {
+            Some(g) => g,
+            None => Grammar::load_batches(path, |b| consume(b, &mut compiled_rules))?,
+        };
+        if i == 0 {
+            grammar = g;
+        } else {
+            grammar.rules_loaded += g.rules_loaded;
+            grammar.categories.extend(g.categories);
+            grammar.equivalence_defs.extend(g.equivalence_defs);
+        }
+    }
+    let unify_config = lt_pattern::EquivalenceConfig::from_defs(&grammar.equivalence_defs)
+        .map_err(|e| CoreError::Parse("unification".into(), e))?;
+    Ok(LoadedRules {
+        grammar,
+        compiled_rules,
+        skipped_counts: skipped,
+        compile_failures,
+        unify_config,
+    })
 }
 
 /// Foundations shared by the hand-authored languages (no legacy Java
@@ -1195,33 +1287,6 @@ impl Pipeline {
         let tagger = Self::load_english_tagger(data_dir)?;
 
         mark("tagger dict+manual");
-        let mut grammar = Grammar::load_file(data_dir.grammar_path(Lang::En))?;
-        if data_dir.style_path(Lang::En).lt_exists() {
-            let style = Grammar::load_file(data_dir.style_path(Lang::En))?;
-            grammar.rules.extend(style.rules);
-            grammar.categories.extend(style.categories);
-            grammar.equivalence_defs.extend(style.equivalence_defs);
-        }
-        // variant-specific rule files (`Language.getRuleFileNames` loads
-        // en/<variant>/grammar.xml and style.xml after the common files)
-        let variant_name = variant.unwrap_or("en-US");
-        for name in ["grammar.xml", "style.xml"] {
-            let path = data_dir
-                .path()
-                .join("en/rules")
-                .join(variant_name)
-                .join(name);
-            if path.lt_exists() {
-                let extra = Grammar::load_file(&path)?;
-                grammar.rules.extend(extra.rules);
-                grammar.categories.extend(extra.categories);
-                grammar.equivalence_defs.extend(extra.equivalence_defs);
-            }
-        }
-        mark("grammar+style+variant");
-        let unify_config = lt_pattern::EquivalenceConfig::from_defs(&grammar.equivalence_defs)
-            .map_err(|e| lt_core::CoreError::Parse("unification".into(), e))?;
-
         // P1.6 filter environment: en_US speller (default spelling rule),
         // tagger-dictionary speller (FindSuggestionsFilter), multitoken
         // speller (multiwords.txt + spelling_global.txt)
@@ -1283,8 +1348,27 @@ impl Pipeline {
         });
         let filters = crate::en::filters::english_filter_registry(env);
 
-        let (compiled_rules, skipped, compile_failures) =
-            compile_rules(&grammar, &filters, enabled_rules);
+        let variant_dir = data_dir
+            .path()
+            .join("en/rules")
+            .join(variant.unwrap_or("en-US"));
+        let LoadedRules {
+            grammar,
+            compiled_rules,
+            skipped_counts: skipped,
+            compile_failures,
+            unify_config,
+        } = load_rules(
+            &[
+                data_dir.grammar_path(Lang::En),
+                data_dir.style_path(Lang::En),
+                variant_dir.join("grammar.xml"),
+                variant_dir.join("style.xml"),
+            ],
+            &filters,
+            enabled_rules,
+            None,
+        )?;
         mark("filters+rule compile");
         let global_chunker = lt_disambig::MultiWordChunker::load(
             &data_dir.path().join("core/spelling_global.txt"),
@@ -1317,7 +1401,15 @@ impl Pipeline {
         let models_dir = data_dir.path().join("en/models");
         mark("disambiguator");
         let english_chunker = if models_dir.join("en-chunker.bin").lt_exists() {
-            Some(lt_chunk::EnglishChunker::load(&models_dir)?)
+            #[cfg(indexed_grammar)]
+            let chunker = lt_chunk::EnglishChunker::load_with_index(
+                &models_dir,
+                &rule_set::model_cache_dir(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/models.index")),
+            )?;
+            #[cfg(not(indexed_grammar))]
+            let chunker = lt_chunk::EnglishChunker::load(&models_dir)?;
+            Some(chunker)
         } else {
             None
         };
@@ -1656,7 +1748,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -1774,7 +1866,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -1992,7 +2084,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -2220,7 +2312,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -2366,7 +2458,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -2631,7 +2723,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -2856,7 +2948,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3198,7 +3290,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3364,7 +3456,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3516,7 +3608,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3692,7 +3784,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3846,7 +3938,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -3972,7 +4064,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4133,7 +4225,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4239,7 +4331,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4416,7 +4508,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4504,7 +4596,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4629,7 +4721,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4740,7 +4832,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4865,7 +4957,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -4978,7 +5070,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -5092,7 +5184,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -5216,7 +5308,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -5329,7 +5421,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -5422,19 +5514,6 @@ impl Pipeline {
                 None
             }
         };
-        let mut grammar = Grammar::load_file(data_dir.grammar_path(Lang::Ru))?;
-        if spelling.is_some() {
-            crate::ru::prepare(&mut grammar);
-        }
-        if data_dir.style_path(Lang::Ru).lt_exists() {
-            let style = Grammar::load_file(data_dir.style_path(Lang::Ru))?;
-            grammar.rules.extend(style.rules);
-            grammar.categories.extend(style.categories);
-            grammar.equivalence_defs.extend(style.equivalence_defs);
-        }
-        let unify_config = lt_pattern::EquivalenceConfig::from_defs(&grammar.equivalence_defs)
-            .map_err(|e| lt_core::CoreError::Parse("unification".into(), e))?;
-
         // `RussianPartialPosTagFilter` calls the language's default
         // disambiguator; the pipeline (and thus the disambiguator) is created
         // after the registry, so it is published through this slot.
@@ -5448,9 +5527,23 @@ impl Pipeline {
             pipeline: Arc::clone(&pipeline_slot),
         });
         let filters = crate::ru::filters::russian_filter_registry(filter_env);
-        let (compiled_rules, skipped, compile_failures) =
-            compile_rules(&grammar, &filters, enabled_rules);
-
+        let LoadedRules {
+            grammar,
+            compiled_rules,
+            skipped_counts: skipped,
+            compile_failures,
+            unify_config,
+        } = load_rules(
+            &[
+                data_dir.grammar_path(Lang::Ru),
+                data_dir.style_path(Lang::Ru),
+            ],
+            &filters,
+            enabled_rules,
+            spelling
+                .as_ref()
+                .map(|_| crate::ru::prepare as fn(&mut Grammar)),
+        )?;
         let multiwords_chunker = lt_disambig::MultiWordChunker::load(
             &data_dir.path().join("ru/words/multiwords.txt"),
             // Java: MultiWordChunker.getInstance("/ru/multiwords.txt")
@@ -5696,7 +5789,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -5857,7 +5950,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6009,7 +6102,7 @@ impl Pipeline {
             srx,
             tagger: None,
             grammar,
-            compiled_rules,
+            compiled_rules: compiled_rules.into(),
             skipped_counts: skipped,
             compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6091,7 +6184,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6186,7 +6279,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6279,7 +6372,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6360,7 +6453,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6444,7 +6537,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6529,7 +6622,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6694,7 +6787,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6794,7 +6887,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6893,7 +6986,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -6995,7 +7088,7 @@ impl Pipeline {
             srx: f.srx,
             tagger: None,
             grammar: f.grammar,
-            compiled_rules: f.compiled_rules,
+            compiled_rules: f.compiled_rules.into(),
             skipped_counts: f.skipped,
             compile_failures: f.compile_failures,
             global_chunker: lt_disambig::MultiWordChunker::load_empty(false, false),
@@ -10709,7 +10802,7 @@ impl Pipeline {
         // in-place chunker/`action="add"` mutations for Catalan, so the
         // Catalan pipeline snapshots after its chunkers instead — D-185).
         // Skipped when no compiled rule needs it.
-        let needs_pre_disambig = self.compiled_rules.iter().any(|r| r.raw_pos);
+        let needs_pre_disambig = self.compiled_rules.raw_pos;
         if self.french.is_some() && needs_pre_disambig {
             analyzed.pre_disambig_tokens = analyzed.tokens.clone();
             analyzed.pre_disambig_detached = Vec::new();
@@ -15210,7 +15303,12 @@ impl Pipeline {
             && disabled_categories.is_empty()
             && !options.enabled_only
             && !options.picky;
-        for rule in &self.compiled_rules {
+        for rule in self.compiled_rules.candidates(
+            &token_lower,
+            &lemma_lower,
+            token_refs.len(),
+            fast_gating,
+        ) {
             if fast_gating && !rule.active_at_default_level {
                 continue;
             }

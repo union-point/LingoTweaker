@@ -10,6 +10,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+serde = { workspace = true }
+sha2 = { workspace = true }
+serde_json = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lt-core = { workspace = true }
 lt-tokenize = { workspace = true }
@@ -29,6 +32,9 @@ unicode-normalization = { workspace = true }
 # crates.io; the `Model` trait lives there and this is the implementation.
 fasttext-pure-rs = { workspace = true }
 
-[dev-dependencies]
-serde = { workspace = true }
+[build-dependencies]
+lt-chunk = { workspace = true }
 serde_json = { workspace = true }
+lt-pattern = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = { workspace = true }
