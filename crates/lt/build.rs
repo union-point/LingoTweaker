@@ -6,6 +6,60 @@ use lt_pattern::{matcher, Grammar};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
+// Lower prevalidated patterns into sequences of shared token IDs. The
+// matcher still owns OR expansion, anchors and all token semantics.
+#[derive(Default)]
+struct TokenPool {
+    tokens: std::collections::HashMap<lt_pattern::PatternToken, u32>,
+    data: Vec<u8>,
+    counts: Vec<u32>,
+}
+
+impl TokenPool {
+    fn write(
+        &mut self,
+        out: &mut Vec<u8>,
+        pat: &lt_pattern::Pattern,
+        compiled: Vec<matcher::CompiledPattern>,
+    ) {
+        let alternatives = matcher::expand_or_groups(&pat.tokens);
+        assert_eq!(alternatives.len(), compiled.len());
+        for (seq, program) in alternatives.into_iter().zip(compiled) {
+            let header = (
+                program.marker_start,
+                program.marker_end,
+                program.min_len,
+                program.has_unification,
+                program.anchor,
+            );
+            let bytes = serde_json::to_vec(&header).unwrap();
+            out.extend(u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            out.extend(bytes);
+            out.extend(u32::try_from(seq.len()).unwrap().to_le_bytes());
+            for token in seq {
+                let id = *self.tokens.entry(token).or_insert_with_key(|token| {
+                    let id = u32::try_from(self.counts.len()).unwrap();
+                    self.counts.push(0);
+                    let mut record = serde_json::to_value(token).unwrap();
+                    let defaults =
+                        serde_json::to_value(lt_pattern::PatternToken::default()).unwrap();
+                    record
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|k, v| defaults.get(k) != Some(v));
+                    let bytes = serde_json::to_vec(&record).unwrap();
+                    self.data
+                        .extend(u32::try_from(bytes.len()).unwrap().to_le_bytes());
+                    self.data.extend(bytes);
+                    id
+                });
+                self.counts[id as usize] += 1;
+                out.extend(id.to_le_bytes());
+            }
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(indexed_grammar)");
     println!("cargo:rerun-if-changed=build.rs");
@@ -36,6 +90,7 @@ fn main() {
         let Ok(mut grammar) = Grammar::load_file(&path) else {
             return;
         };
+        let mut pool = TokenPool::default();
         let mut payload = Vec::new();
         let mut entries = Vec::new();
         let mut exceptions = Vec::new();
@@ -51,6 +106,7 @@ fn main() {
                 }
             }
         }
+        let defaults = serde_json::to_value(lt_pattern::RuleDef::default()).unwrap();
         for mut rule in std::mem::take(&mut grammar.rules) {
             rule.examples.clear();
             rule.source_file.clear();
@@ -66,8 +122,12 @@ fn main() {
                 && hints
                     .iter()
                     .any(|h| h.values_lower.iter().all(|v| frequency[v] < 150))
-                && !pat.tokens.is_empty()
-                && matcher::compile_patterns(&pat.tokens, pat.marker_start, pat.marker_end).is_ok();
+                && !pat.tokens.is_empty();
+            let program = deferred
+                .then(|| {
+                    matcher::compile_patterns(&pat.tokens, pat.marker_start, pat.marker_end).ok()
+                })
+                .flatten();
             // A group can contain hundreds of shared exceptions. None of
             // these are needed until the main pattern actually matched.
             let anti = if rule.antipatterns.is_empty() {
@@ -78,34 +138,61 @@ fn main() {
                         .entry(std::mem::take(&mut rule.antipatterns))
                         .or_insert_with_key(|patterns| {
                             let start = exceptions.len();
-                            let mut encoder =
-                                DeflateEncoder::new(&mut exceptions, Compression::fast());
-                            serde_json::to_writer(&mut encoder, patterns).unwrap();
-                            encoder.finish().unwrap();
+                            for p in patterns {
+                                if let Ok(program) = matcher::compile_patterns(
+                                    &p.tokens,
+                                    p.marker_start,
+                                    p.marker_end,
+                                ) {
+                                    pool.write(&mut exceptions, p, program);
+                                }
+                            }
                             (start, exceptions.len())
                         }),
                 )
             };
             let start = payload.len();
-            let mut encoder = DeflateEncoder::new(&mut payload, Compression::fast());
-            serde_json::to_writer(&mut encoder, &rule).unwrap();
-            encoder.finish().unwrap();
-            let info = deferred.then(|| {
-                (
-                    minimum,
-                    pat.raw_pos,
-                    hints
-                        .into_iter()
-                        .map(|h| (h.inflected, h.values_lower))
-                        .collect::<Vec<_>>(),
-                )
+            let info = program.map(|program| {
+                pool.write(&mut payload, pat, program);
+                let offset = payload.len();
+                let active = rule.category_default_on
+                    && !rule.tags.iter().any(|t| t == "picky")
+                    && !(rule.goal_specific && !rule.tone_tags.is_empty());
+                (minimum, pat.raw_pos, active, offset)
             });
-            entries.push((start, payload.len(), info, anti));
+            if info.is_some() {
+                rule.pattern.tokens.clear();
+                // Keep the message metadata separate from the binary program.
+                let mut metadata = serde_json::to_value(&rule).unwrap();
+                metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|k, v| defaults.get(k) != Some(v));
+                serde_json::to_writer(&mut payload, &(metadata, &hints)).unwrap();
+            } else {
+                let mut encoder = DeflateEncoder::new(&mut payload, Compression::fast());
+                serde_json::to_writer(&mut encoder, &rule).unwrap();
+                encoder.finish().unwrap();
+            }
+            entries.push((
+                start,
+                payload.len(),
+                info.map(|(n, raw, active, offset)| (n, raw, active, hints, offset)),
+                anti,
+            ));
         }
         let mut index = Sha256::digest(&bytes).to_vec();
         let mut encoder = DeflateEncoder::new(&mut index, Compression::fast());
         serde_json::to_writer(&mut encoder, &(grammar, entries)).unwrap();
         encoder.finish().unwrap();
+        let mut tokens = Vec::new();
+        for count in pool.counts {
+            tokens.extend(count.to_le_bytes());
+        }
+        let mut token_data = u32::try_from(tokens.len()).unwrap().to_le_bytes().to_vec();
+        token_data.extend(tokens);
+        token_data.extend(pool.data);
+        fs::write(out.join(format!("{name}.tokens")), token_data).unwrap();
         fs::write(out.join(format!("{name}.index")), index).unwrap();
         fs::write(out.join(format!("{name}.rules")), payload).unwrap();
         fs::write(out.join(format!("{name}.anti")), exceptions).unwrap();

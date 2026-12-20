@@ -841,6 +841,48 @@ fn compile_rules(
     compile_batch(grammar, filters, enabled_rules, None)
 }
 
+fn assemble_pattern(
+    rule: &lt_pattern::RuleDef,
+    compiled: Vec<pm::CompiledPattern>,
+    antipatterns: rule_set::Antipatterns,
+    filter: Option<(Arc<dyn lt_pattern::RuleFilter>, String)>,
+    context_for_sure_match: i32,
+    minimum: usize,
+    hints: Vec<pm::CompiledHint>,
+) -> Arc<CompiledRule> {
+    Arc::new(CompiledRule {
+        rule_id: rule.id.clone(),
+        sub_id: rule.sub_id.clone(),
+        category_id: rule.category_id.clone().unwrap_or_default(),
+        category_name: rule.category_name.clone().unwrap_or_default(),
+        message: rule.message.clone().unwrap_or_default(),
+        short_message: rule.short.clone(),
+        compiled,
+        suggestions: rule.suggestions.clone(),
+        suggestion_suppress: rule.suggestion_suppress.clone(),
+        message_match_refs: rule.message_match_refs.clone(),
+        filter,
+        antipatterns,
+        regex: None,
+        description: rule.name.clone().unwrap_or_default(),
+        issue_type: rule.issue_type.clone(),
+        context_for_sure_match,
+        min_prev_matches: rule.min_prev_matches,
+        distance_tokens: rule.distance_tokens,
+        category_default_on: rule.category_default_on,
+        active_at_default_level: rule.category_default_on
+            && !rule.tags.iter().any(|t| t == "picky")
+            && !(rule.goal_specific && !rule.tone_tags.is_empty()),
+        tags: rule.tags.clone(),
+        tone_tags: rule.tone_tags.clone(),
+        goal_specific: rule.goal_specific,
+        min_token_count: minimum,
+        hints,
+        message_suppress_misspelled: rule.message_suppress_misspelled,
+        raw_pos: rule.pattern.raw_pos,
+    })
+}
+
 fn compile_batch(
     grammar: &Grammar,
     filters: &lt_pattern::FilterRegistry,
@@ -1128,37 +1170,15 @@ fn compile_batch(
                         context_for_sure_match,
                     }) => {
                         let hint_info = pm::pattern_hints(&rule.pattern.tokens);
-                        compiled_rules.push(Arc::new(CompiledRule {
-                            rule_id: rule.id.clone(),
-                            sub_id: rule.sub_id.clone(),
-                            category_id: rule.category_id.clone().unwrap_or_default(),
-                            category_name: rule.category_name.clone().unwrap_or_default(),
-                            message: rule.message.clone().unwrap_or_default(),
-                            short_message: rule.short.clone(),
+                        compiled_rules.push(assemble_pattern(
+                            rule,
                             compiled,
-                            suggestions: rule.suggestions.clone(),
-                            suggestion_suppress: rule.suggestion_suppress.clone(),
-                            message_match_refs: rule.message_match_refs.clone(),
+                            antipatterns.into(),
                             filter,
-                            antipatterns: antipatterns.into(),
-                            regex: None,
-                            description: rule.name.clone().unwrap_or_default(),
-                            issue_type: rule.issue_type.clone(),
                             context_for_sure_match,
-                            min_prev_matches: rule.min_prev_matches,
-                            distance_tokens: rule.distance_tokens,
-                            category_default_on: rule.category_default_on,
-                            active_at_default_level: rule.category_default_on
-                                && !rule.tags.iter().any(|t| t == "picky")
-                                && !(rule.goal_specific && !rule.tone_tags.is_empty()),
-                            tags: rule.tags.clone(),
-                            tone_tags: rule.tone_tags.clone(),
-                            goal_specific: rule.goal_specific,
-                            min_token_count: hint_info.0,
-                            hints: hint_info.1,
-                            message_suppress_misspelled: rule.message_suppress_misspelled,
-                            raw_pos: rule.pattern.raw_pos,
-                        }));
+                            hint_info.0,
+                            hint_info.1,
+                        ));
                     }
                     None => {}
                 }
@@ -15513,6 +15533,7 @@ impl Pipeline {
                 rule.suggestion_suppress.clone()
             };
             let mut immunized_computed = false;
+            let mut exceptions = None;
             for pattern in &rule.compiled {
                 let synth: Option<&dyn pm::Synthesizer> = self.synthesizer();
                 // Java `PatternRuleMatcher.match`: raw_pos rules read the
@@ -15563,13 +15584,15 @@ impl Pipeline {
                 if found.is_empty() {
                     continue;
                 }
-                let found = if rule.antipatterns.is_empty() {
+                let exceptions = exceptions
+                    .get_or_insert_with(|| self.compiled_rules.exceptions(&rule.antipatterns));
+                let found = if exceptions.is_empty() {
                     found
                 } else {
                     if !immunized_computed {
                         immunized_computed = true;
                         let mut immune = vec![false; rule_refs.len()];
-                        for ap in &rule.antipatterns {
+                        for ap in exceptions.iter() {
                             // Java resolves `<match>` references in
                             // antipatterns with the language synthesizer;
                             // antipatterns always match the disambiguated
@@ -15679,7 +15702,7 @@ impl Pipeline {
                     // the matched text's case (unless the rule controls it
                     // with case-converting `<match>` elements).
                     let (starts_upper, all_upper) =
-                        suggestion_case_flags(rule, pattern.marker_start, rule_refs, &m);
+                        suggestion_case_flags(&rule, pattern.marker_start, rule_refs, &m);
                     if starts_upper || all_upper {
                         let original = sentence_text.get(range.start..range.end).unwrap_or("");
                         for suggestion in &mut suggestions {

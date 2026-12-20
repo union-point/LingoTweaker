@@ -3,7 +3,32 @@
 //! match before its token program is needed.
 use super::{pm, Arc, CompiledRule};
 use lt_core::compact::StringTable;
+use std::borrow::Cow;
+#[cfg(indexed_grammar)]
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
+
+// Reuse programs which actually recur. A one-off match should not pin
+// the entire rule and its exception group for the lifetime of the engine.
+#[cfg(indexed_grammar)]
+#[derive(Default)]
+struct Admission(AtomicU8);
+
+#[cfg(indexed_grammar)]
+impl Admission {
+    fn admit(&self, used: &AtomicUsize, limit: usize) -> bool {
+        // Each candidate has a single chance to reserve a permanent slot.
+        if self
+            .0
+            .fetch_update(Relaxed, Relaxed, |hits| (hits < 3).then_some(hits + 1))
+            != Ok(2)
+        {
+            return false;
+        }
+        used.fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1))
+            .is_ok()
+    }
+}
 
 /// Cargo builds keep the model cache in the build script's output
 /// directory. An installed binary can carry a sibling lt-models directory.
@@ -30,6 +55,10 @@ pub struct RuleSet {
     pub(super) raw_pos: bool,
     slots: Vec<Slot>,
     index: Index,
+    #[cfg(indexed_grammar)]
+    retained: AtomicUsize,
+    #[cfg(indexed_grammar)]
+    groups: AtomicUsize,
 }
 
 struct Slot {
@@ -41,7 +70,11 @@ struct Slot {
     #[cfg(indexed_grammar)]
     source: &'static [u8],
     #[cfg(indexed_grammar)]
+    binary: Option<Box<BinaryRule>>,
+    #[cfg(indexed_grammar)]
     anti: Option<Arc<Exceptions>>,
+    #[cfg(indexed_grammar)]
+    admission: Admission,
 }
 
 #[derive(Default)]
@@ -104,28 +137,74 @@ impl std::ops::Deref for RuleSet {
 impl Slot {
     fn get(&self) -> &Arc<CompiledRule> {
         #[cfg(indexed_grammar)]
-        return self.rule.get_or_init(|| {
-            let grammar = super::Grammar {
-                rules: vec![decode(self.source)],
-                ..Default::default()
-            };
-            // Only validated, default-on rules without filters are deferred.
-            let mut rule = super::compile_rules(&grammar, &Default::default(), &[])
-                .0
-                .pop()
-                .expect("prevalidated rule");
-            if let Some(anti) = &self.anti {
-                Arc::get_mut(&mut rule).unwrap().antipatterns =
-                    Antipatterns(Storage::Deferred(anti.clone()));
-            }
-            rule
-        });
+        return self.rule.get_or_init(|| self.compile());
         #[cfg(not(indexed_grammar))]
         self.rule.get().unwrap()
+    }
+
+    fn candidate<'a>(&'a self, _set: &RuleSet) -> Cow<'a, Arc<CompiledRule>> {
+        #[cfg(indexed_grammar)]
+        if self.rule.get().is_none() && !self.admission.admit(&_set.retained, 160) {
+            return Cow::Owned(self.compile());
+        }
+        Cow::Borrowed(self.get())
+    }
+
+    #[cfg(indexed_grammar)]
+    fn compile(&self) -> Arc<CompiledRule> {
+        if let Some(binary) = &self.binary {
+            let (rule, hints) = serde_json::from_slice(self.source).unwrap();
+            let compiled = binary.pool.patterns(binary.program, true);
+            let context = compiled
+                .iter()
+                .map(pm::CompiledPattern::estimate_context_for_sure_match)
+                .max()
+                .unwrap_or(0);
+            let anti = match &self.anti {
+                Some(group) => Antipatterns(Storage::Deferred(group.clone())),
+                None => Vec::new().into(),
+            };
+            return super::assemble_pattern(
+                &rule,
+                compiled,
+                anti,
+                None,
+                context,
+                self.minimum,
+                hints,
+            );
+        }
+        let grammar = super::Grammar {
+            rules: vec![decode(self.source)],
+            ..Default::default()
+        };
+        // Only validated, default-on rules without filters are deferred.
+        let mut rule = super::compile_rules(&grammar, &Default::default(), &[])
+            .0
+            .pop()
+            .expect("prevalidated rule");
+        if let Some(anti) = &self.anti {
+            Arc::get_mut(&mut rule).unwrap().antipatterns =
+                Antipatterns(Storage::Deferred(anti.clone()));
+        }
+        rule
     }
 }
 
 impl RuleSet {
+    pub(super) fn exceptions<'a>(
+        &self,
+        patterns: &'a Antipatterns,
+    ) -> Cow<'a, [Arc<pm::CompiledPattern>]> {
+        #[cfg(indexed_grammar)]
+        if let Storage::Deferred(group) = &patterns.0 {
+            if group.compiled.get().is_none() && !group.admission.admit(&self.groups, 24) {
+                return Cow::Owned(group.compile());
+            }
+        }
+        Cow::Borrowed(patterns)
+    }
+
     pub fn len(&self) -> usize {
         self.all.get().map_or(self.slots.len(), Vec::len)
     }
@@ -148,7 +227,11 @@ impl RuleSet {
             #[cfg(indexed_grammar)]
             source: &[],
             #[cfg(indexed_grammar)]
+            binary: None,
+            #[cfg(indexed_grammar)]
             anti: None,
+            #[cfg(indexed_grammar)]
+            admission: Admission::default(),
         });
     }
 
@@ -158,14 +241,14 @@ impl RuleSet {
         lemmas: &pm::LowerIndexMap,
         n: usize,
         default_level: bool,
-    ) -> impl Iterator<Item = &Arc<CompiledRule>> {
+    ) -> impl Iterator<Item = Cow<'_, Arc<CompiledRule>>> {
         let hits = self.index.matches(words, lemmas);
         let direct = if self.slots.is_empty() {
             self.all.get().map_or(&[][..], Vec::as_slice)
         } else {
             &[]
         };
-        direct.iter().chain(
+        direct.iter().map(Cow::Borrowed).chain(
             self.slots
                 .iter()
                 .filter(move |slot| {
@@ -173,7 +256,7 @@ impl RuleSet {
                         && n >= slot.minimum
                         && hits[slot.start..slot.end].iter().all(|&v| v)
                 })
-                .map(Slot::get),
+                .map(|s| s.candidate(self)),
         )
     }
 }
@@ -222,7 +305,93 @@ impl<'a> IntoIterator for &'a Antipatterns {
 }
 
 #[cfg(indexed_grammar)]
+struct BinaryRule {
+    pool: Arc<TokenPool>,
+    program: &'static [u8],
+}
+
+// Trusted build output only. External XML and packs never supply bytecode.
+#[cfg(indexed_grammar)]
+struct TokenPool {
+    tokens: Vec<TokenEntry>,
+}
+
+#[cfg(indexed_grammar)]
+struct TokenEntry {
+    source: &'static [u8],
+    shared: bool,
+    compiled: OnceLock<Arc<pm::CompiledToken>>,
+}
+
+#[cfg(indexed_grammar)]
+fn word(input: &mut &'static [u8]) -> usize {
+    u32::from_le_bytes(input.split_off(..4).unwrap().try_into().unwrap()) as usize
+}
+
+#[cfg(indexed_grammar)]
+fn record(input: &mut &'static [u8]) -> &'static [u8] {
+    let len = word(input);
+    input.split_off(..len).unwrap()
+}
+
+#[cfg(indexed_grammar)]
+impl TokenPool {
+    fn new(mut input: &'static [u8]) -> Self {
+        let counts = record(&mut input);
+        let tokens = counts
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|count| TokenEntry {
+                source: record(&mut input),
+                // A token used by many sequences is worth keeping even
+                // when none of those rules recur on its own.
+                shared: u32::from_le_bytes(*count) >= 4,
+                compiled: OnceLock::new(),
+            })
+            .collect();
+        Self { tokens }
+    }
+
+    fn patterns(&self, mut data: &'static [u8], skip_immunized: bool) -> Vec<pm::CompiledPattern> {
+        let mut result = Vec::new();
+        while !data.is_empty() {
+            let (marker_start, marker_end, min_len, has_unification, anchor) =
+                serde_json::from_slice(record(&mut data)).unwrap();
+            let tokens = (0..word(&mut data))
+                .map(|_| {
+                    let token = &self.tokens[word(&mut data)];
+                    let build = || {
+                        Arc::new(
+                            pm::compile_token(&serde_json::from_slice(token.source).unwrap())
+                                .expect("validated token"),
+                        )
+                    };
+                    if token.shared {
+                        token.compiled.get_or_init(build).clone()
+                    } else {
+                        build()
+                    }
+                })
+                .collect();
+            result.push(pm::CompiledPattern {
+                tokens,
+                marker_start,
+                marker_end,
+                min_len,
+                has_unification,
+                anchor,
+                skip_immunized,
+            });
+        }
+        result
+    }
+}
+
+#[cfg(indexed_grammar)]
 struct Exceptions {
+    pool: Arc<TokenPool>,
+    admission: Admission,
     data: &'static [u8],
     compiled: OnceLock<Vec<Arc<pm::CompiledPattern>>>,
 }
@@ -230,15 +399,15 @@ struct Exceptions {
 #[cfg(indexed_grammar)]
 impl Exceptions {
     fn get(&self) -> &[Arc<pm::CompiledPattern>] {
-        self.compiled.get_or_init(|| {
-            let mut compiler = pm::PatternCompiler::default();
-            let mut result = Vec::new();
-            let patterns: Vec<lt_pattern::Pattern> = decode(self.data);
-            for pattern in patterns {
-                result.extend_from_slice(compiler.antipattern(&pattern));
-            }
-            result
-        })
+        self.compiled.get_or_init(|| self.compile())
+    }
+
+    fn compile(&self) -> Vec<Arc<pm::CompiledPattern>> {
+        self.pool
+            .patterns(self.data, false)
+            .into_iter()
+            .map(Arc::new)
+            .collect()
     }
 }
 
@@ -263,20 +432,22 @@ pub(super) fn load_index(
     type Entry = (
         usize,
         usize,
-        Option<(usize, bool, Vec<(bool, Vec<String>)>)>,
+        Option<(usize, bool, bool, Vec<pm::CompiledHint>, usize)>,
         Option<(usize, usize)>,
     );
-    let (index, data, exceptions): (&[u8], &'static [u8], &'static [u8]) =
+    let (index, data, exceptions, tokens): (&[u8], &'static [u8], &'static [u8], &'static [u8]) =
         match path.file_name()?.to_str()? {
             "grammar.xml" => (
                 include_bytes!(concat!(env!("OUT_DIR"), "/grammar.index")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/grammar.rules")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/grammar.anti")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/grammar.tokens")),
             ),
             "style.xml" => (
                 include_bytes!(concat!(env!("OUT_DIR"), "/style.index")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/style.rules")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/style.anti")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/style.tokens")),
             ),
             _ => return None,
         };
@@ -290,6 +461,7 @@ pub(super) fn load_index(
         .ok()?;
     let (mut grammar, entries): (super::Grammar, Vec<Entry>) = serde_json::from_slice(&buf).ok()?;
     grammar.rules_loaded = entries.len();
+    let pool = Arc::new(TokenPool::new(tokens));
     let mut groups = std::collections::HashMap::new();
     for (a, b, info, group) in entries {
         let anti = group.map(|(start, end)| {
@@ -297,6 +469,8 @@ pub(super) fn load_index(
                 .entry(start)
                 .or_insert_with(|| {
                     Arc::new(Exceptions {
+                        pool: pool.clone(),
+                        admission: Admission::default(),
                         data: &exceptions[start..end],
                         compiled: OnceLock::new(),
                     })
@@ -304,19 +478,24 @@ pub(super) fn load_index(
                 .clone()
         });
         let source = &data[a..b];
-        if let Some((minimum, raw_pos, hints)) = info {
+        if let Some((minimum, raw_pos, active_at_default_level, hints, offset)) = info {
             let start = rules.index.hints as usize;
-            for (inflected, values) in hints {
-                rules.index.add(inflected, &values);
+            for hint in &hints {
+                rules.index.add(hint.inflected, &hint.values_lower);
             }
             rules.raw_pos |= raw_pos;
             rules.slots.push(Slot {
                 start,
                 end: rules.index.hints as usize,
                 minimum,
-                source,
+                source: &data[offset..b],
+                binary: Some(Box::new(BinaryRule {
+                    pool: pool.clone(),
+                    program: &data[a..offset],
+                })),
                 anti,
-                active_at_default_level: true,
+                admission: Admission::default(),
+                active_at_default_level,
                 rule: OnceLock::new(),
             });
         } else {
@@ -349,6 +528,22 @@ pub(super) fn load_index(
 mod tests {
     use super::*;
 
+    #[cfg(indexed_grammar)]
+    #[test]
+    fn admission_is_bounded_and_one_shot() {
+        let used = AtomicUsize::new(0);
+        let hot = Admission::default();
+        assert!(!hot.admit(&used, 1));
+        assert!(!hot.admit(&used, 1));
+        assert!(hot.admit(&used, 1));
+        let cold = Admission::default();
+        for _ in 0..300 {
+            assert!(!hot.admit(&used, 1));
+            assert!(!cold.admit(&used, 1));
+        }
+        assert_eq!(used.load(Relaxed), 1);
+    }
+
     #[test]
     fn alternative_hints_distinguish_lemmas_and_surface_forms() {
         let mut index = Index::default();
@@ -362,6 +557,45 @@ mod tests {
         lemmas.insert("be".into(), vec![1]);
         assert_eq!(index.matches(&words, &lemmas), [true, true, false, true]);
         assert_eq!(index.matches(&lemmas, &words), [false, false, true, false]);
+    }
+
+    #[cfg(indexed_grammar)]
+    #[test]
+    fn indexed_pattern_metadata_matches_xml() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/en/rules/grammar.xml");
+        let mut set = RuleSet::default();
+        // Load only precompiled entries. Each slot has a corresponding
+        // rule in the source and materializing the inventory is repeatable.
+        load_index(&path, &mut set, |_, _| {}).unwrap();
+        assert!(!set.is_empty());
+        let xml = lt_pattern::Grammar::load_file(&path).unwrap();
+        let mut rules = xml.rules.iter();
+        let inventory = &set[..];
+        assert!(std::ptr::eq(inventory, &set[..]));
+        for rule in inventory {
+            let def = rules
+                .find(|r| r.id == rule.rule_id && r.sub_id == rule.sub_id)
+                .unwrap();
+            assert_eq!(rule.message, def.message.as_deref().unwrap_or_default());
+            assert_eq!(rule.suggestions, def.suggestions);
+            assert_eq!(rule.raw_pos, def.pattern.raw_pos);
+            let (min, hints, _) = pm::pattern_hints(&def.pattern.tokens);
+            assert_eq!(rule.min_token_count, min);
+            assert_eq!(rule.hints.len(), hints.len());
+            for (a, b) in rule.hints.iter().zip(hints) {
+                assert_eq!(a.values_lower, b.values_lower);
+                assert_eq!((a.inflected, a.token_index), (b.inflected, b.token_index));
+            }
+            let seqs = pm::expand_or_groups(&def.pattern.tokens);
+            assert_eq!(rule.compiled.len(), seqs.len());
+            for (program, seq) in rule.compiled.iter().zip(seqs) {
+                assert_eq!(program.tokens.len(), seq.len());
+                assert_eq!(program.marker_start, def.pattern.marker_start);
+                assert_eq!(program.marker_end, def.pattern.marker_end);
+                assert!(program.skip_immunized);
+            }
+        }
     }
 
     #[cfg(indexed_grammar)]
