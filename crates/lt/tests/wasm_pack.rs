@@ -125,3 +125,28 @@ fn mount_read_semantics() {
     // A path outside every mount still uses the real file system.
     assert!(lt_data::fs::exists("Cargo.toml"));
 }
+
+#[test]
+fn russian_synthesis_from_memory_pack() {
+    let Some(pack) = pack_for("ru") else {
+        return;
+    };
+    let engine = lt::Engine::builder(lt::Lang::Ru)
+        .unwrap()
+        .data_dir(lt::DataDir::from_pack_bytes(pack).unwrap())
+        .build()
+        .unwrap();
+    let text = "Мы идёт домой. 🙂 Для новой версой нужен тест.";
+    let result = engine.check(text).unwrap();
+    let repairs: Vec<_> = result
+        .matches
+        .iter()
+        .map(|m| {
+            (
+                &text[m.range.start..m.range.end],
+                m.suggestions[0].value.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(repairs, [("Мы идёт", "Мы идём"), ("версой", "версии")]);
+}

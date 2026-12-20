@@ -1498,6 +1498,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn russian_contextual_phrase_offsets_follow_api_version() {
+        let s = state();
+        if s.engine("ru-RU").is_err() {
+            return;
+        }
+        let prefix = "Готово. 🙂 В ";
+        let phrase = "новый версиии";
+        let text = format!("{prefix}{phrase} есть поиск.");
+        let body = serde_urlencoded::to_string([("language", "ru-RU"), ("text", &text)]).unwrap();
+        for (path, offset, length) in [
+            (
+                "/v2/check",
+                prefix.encode_utf16().count(),
+                phrase.encode_utf16().count(),
+            ),
+            ("/v3/check", prefix.len(), phrase.len()),
+        ] {
+            let (status, value) = send(router(s.clone()), "POST", path, &body).await;
+            assert_eq!(status, StatusCode::OK);
+            let matches = value["matches"].as_array().unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0]["rule"]["id"], "MORFOLOGIK_RULE_RU_RU");
+            assert_eq!(matches[0]["offset"], offset);
+            assert_eq!(matches[0]["length"], length);
+            assert_eq!(matches[0]["replacements"][0]["value"], "новой версии");
+        }
+    }
+
+    #[tokio::test]
     async fn check_unknown_language_is_400() {
         let router = router(state());
         let (status, _) = send(router, "POST", "/v2/check", "text=hi&language=xx-XX").await;
