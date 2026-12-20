@@ -26,11 +26,12 @@ pub struct DashConfig {
 }
 
 pub struct DashRule {
-    /// one automaton over all compound variants (all four dash spellings per
-    /// compound): Java uses Aho-Corasick; the naive per-compound `str::find`
-    /// scan was 60%+ of the Portuguese check time (every compound rescans
-    /// the sentence)
-    automaton: aho_corasick::AhoCorasick,
+    // Group by the component before the first hyphen. A sentence
+    // without dashes can skip this index altogether.
+    max_prefix: usize,
+    prefixes: lt_core::compact::StringTable<u32>,
+    suffixes: Vec<(Box<str>, u32)>,
+    literal: Option<aho_corasick::AhoCorasick>,
     config: DashConfig,
 }
 
@@ -42,8 +43,10 @@ impl DashRule {
         let text = lt_data::fs::read_to_string(&path).map_err(|e| {
             lt_core::CoreError::Data(format!("cannot read {}: {e}", path.display()))
         })?;
-        let mut compounds = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut max_prefix = 0;
+        let mut prefixes = lt_core::compact::StringTable::default();
+        let mut suffixes = Vec::new();
+        let mut literals = Vec::new();
         for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -56,24 +59,30 @@ impl DashRule {
             } else {
                 line
             };
-            for variant in [
-                word.replace('-', "–"),
-                word.replace('-', "—"),
-                word.replace('-', " – "),
-                word.replace('-', " — "),
-            ] {
-                if seen.insert(variant.clone()) {
-                    compounds.push(variant);
-                }
+            if let Some((first, rest)) = word.split_once('-') {
+                max_prefix = max_prefix.max(first.len());
+                let head = prefixes.get_or_insert(first, u32::MAX);
+                suffixes.push((Box::from(rest), *head));
+                *head = (suffixes.len() - 1) as u32;
+            } else {
+                literals.push(word);
             }
         }
-        compounds.sort();
-        compounds.dedup();
-        // Java `AbstractDashRule` builds an AhoCorasick over the compounds
-        // and finds all overlapping occurrences in one pass over the text.
-        let automaton = aho_corasick::AhoCorasick::new(&compounds)
-            .map_err(|e| lt_core::CoreError::Data(format!("dash automaton: {e}")))?;
-        Ok(Self { automaton, config })
+        let literal = if literals.is_empty() {
+            None
+        } else {
+            Some(
+                aho_corasick::AhoCorasick::new(literals)
+                    .map_err(|e| lt_core::CoreError::Data(format!("dash automaton: {e}")))?,
+            )
+        };
+        Ok(Self {
+            max_prefix,
+            prefixes,
+            suffixes,
+            literal,
+            config,
+        })
     }
 
     pub fn rule_id(&self) -> &str {
@@ -84,11 +93,58 @@ impl DashRule {
     pub fn check_sentence(&self, sentence: &AnalyzedSentence) -> Vec<Match> {
         let text = &sentence.text;
         let mut hits: Vec<(usize, usize)> = Vec::new();
-        // overlapping (byte-level) matches over all compounds at once; a
-        // UTF-8 continuation byte can never start a match, so byte offsets
-        // are char-aligned like the old slide-by-one-char scan
-        for m in self.automaton.find_overlapping_iter(text.as_bytes()) {
-            hits.push((m.start(), m.end()));
+        if let Some(literal) = &self.literal {
+            for m in literal.find_overlapping_iter(text) {
+                hits.push((m.start(), m.end()));
+            }
+        }
+        for (start, dash) in text.match_indices(['–', '—']) {
+            for sep in [dash, if dash == "–" { " – " } else { " — " }] {
+                let spaced = usize::from(sep != dash);
+                let Some(end) = start.checked_sub(spaced) else {
+                    continue;
+                };
+                let Some(tail) = text.get(end..).and_then(|t| t.strip_prefix(sep)) else {
+                    continue;
+                };
+                // Try every possible start at a language-specific boundary.
+                for begin in text[..end]
+                    .char_indices()
+                    .rev()
+                    .take_while(|&(i, _)| end - i <= self.max_prefix + 4)
+                    .filter(|&(_, c)| (self.config.boundary)(c))
+                    .map(|(i, c)| i + c.len_utf8())
+                    .chain([0])
+                {
+                    if end - begin > self.max_prefix {
+                        continue;
+                    }
+                    let Some(&head) = self.prefixes.get(&text[begin..end]) else {
+                        continue;
+                    };
+                    let mut link = head;
+                    while link != u32::MAX {
+                        let (suffix, next) = &self.suffixes[link as usize];
+                        let mut rest = tail;
+                        // All hyphens in a compound use the same variant.
+                        if suffix.split('-').enumerate().all(|(i, part)| {
+                            let Some(after) = (if i == 0 {
+                                Some(rest)
+                            } else {
+                                rest.strip_prefix(sep)
+                            })
+                            .and_then(|r| r.strip_prefix(part)) else {
+                                return false;
+                            };
+                            rest = after;
+                            true
+                        }) {
+                            hits.push((begin, text.len() - rest.len()));
+                        }
+                        link = *next;
+                    }
+                }
+            }
         }
         // Java reverses the Aho-Corasick hits (ordered by end position), so
         // later matches are processed first and win the overlap check.
@@ -201,4 +257,49 @@ pub fn portuguese(data_dir: &Path, pre_reform: bool) -> Result<DashRule> {
             boundary: pt_boundary,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sentence(s: &str) -> AnalyzedSentence {
+        AnalyzedSentence {
+            text: s.to_owned(),
+            offset: 7,
+            tokens: vec![],
+            pre_disambig_tokens: vec![],
+            pre_disambig_detached: vec![],
+        }
+    }
+
+    #[test]
+    fn uniform_dashes_and_language_boundaries() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !lt_data::fs::exists(dir.join("en/words/compounds.txt")) {
+            return;
+        }
+        let en = english(&dir).unwrap();
+        for sep in ["—", "–", " — ", " – "] {
+            let word = ["air", "to", "air"].join(sep);
+            let s = sentence(&format!("🙂 {word}!"));
+            let found = en.check_sentence(&s);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].range, TextRange::new(12, 12 + word.len()));
+            assert_eq!(found[0].suggestions[0].value, "air-to-air");
+        }
+        for control in ["air-to-air", "air—to–air", "chair—to—air", "air—to—airship"] {
+            assert!(
+                en.check_sentence(&sentence(control)).is_empty(),
+                "{control}"
+            );
+        }
+        if !lt_data::fs::exists(dir.join("ru/words/compounds.txt")) {
+            return;
+        }
+        let ru = crate::ru::rules::dash_instance(&dir).unwrap();
+        let found = ru.check_sentence(&sentence("Из дома, из — за туч."));
+        assert_eq!(found[0].suggestions[0].value, "из-за");
+        assert!(ru.check_sentence(&sentence("из-за туч")).is_empty());
+    }
 }
