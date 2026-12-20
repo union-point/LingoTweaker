@@ -47,6 +47,58 @@ struct Outcome {
 }
 
 #[test]
+fn short_text_requires_model_and_word_agreement() {
+    let model = detect_model::bundled().expect("model loads");
+    let lex = lexicon();
+    let detect = |text, gates: &Gates| {
+        detect::detect(text, &lex, Some(model), detect_refiner::bundled(), gates)
+            .map(|hit| hit.language)
+    };
+    let defaults = Gates::default();
+    for (text, expected) in [
+        ("Привет", Lang::Ru),
+        ("ПРИВЕТ!", Lang::Ru),
+        ("Как дела?", Lang::Ru),
+        ("Это ашибка в тексте.", Lang::Ru),
+        ("Привіт", Lang::Uk),
+        ("Bonjour", Lang::Fr),
+        ("How are you?", Lang::En),
+        ("Καλημέρα", Lang::El),
+    ] {
+        assert_eq!(detect(text, &defaults), Some(expected), "{text}");
+    }
+    for text in [
+        "Да",
+        "Мир",
+        "Ciao!",
+        "12345",
+        "Дзякуй",
+        "Добрий день",
+        "Hello Привет",
+        "Привет, John!",
+        "Привет Привет Hello",
+    ] {
+        assert_eq!(detect(text, &defaults), None, "{text}");
+    }
+    for gates in [
+        Gates {
+            min_chars: 25,
+            ..defaults
+        },
+        Gates {
+            min_confidence: 0.95,
+            ..defaults
+        },
+        Gates {
+            min_margin: 10.0,
+            ..defaults
+        },
+    ] {
+        assert_eq!(detect("Привет", &gates), None);
+    }
+}
+
+#[test]
 fn reports_accuracy_per_language() {
     let model = detect_model::bundled().expect("model loads");
     let refiner = detect_refiner::bundled();

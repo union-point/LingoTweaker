@@ -989,6 +989,7 @@ dependencies = [
  "aho-corasick",
  "fancy-regex",
  "fasttext-pure-rs",
+ "flate2",
  "lt-chunk",
  "lt-core",
  "lt-data",

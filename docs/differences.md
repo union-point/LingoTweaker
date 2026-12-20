@@ -817,3 +817,24 @@ Reproduce: build the trees with
 `lt-cli check -l nl --lines --today 2026-09-19 --file docs/parity/golden/nl-full.txt --data-dir <out>`
 against `docs/parity/golden/nl-full.java.tsv` with
 `scripts/oracle/compare-checks.py`.
+
+## 20. Short automatic language detection
+
+**Intentional, Rust more correct on these examples.** With
+`language=auto&preferredVariants=en-US,ru-RU`, the local Java 6.9-SNAPSHOT
+server using the built-in detector (`+fallback`) checked `Bonjour` as Breton
+and `Мне нравиться читать.` as Ukrainian. Rust selects French and Russian,
+respectively. The variants select regional codes after detection.
+
+For fragments below the default 20 significant units with at least five
+letters, Rust checks lowercase alphabetic tokens joined by spaces. It accepts
+the primary model only when it clears the confidence and margin thresholds
+and the same language alone has the most distinct common-word hits. The
+original text goes to the proofreader unchanged. Explicit language checks
+and the pinned per-language parity comparisons bypass detection.
+
+**Remaining gaps.** Java recognizes `Дзякуй` as Belarusian. Rust's model
+prefers Russian while the word list favors Belarusian, so Rust abstains.
+The native detector reports no decision and v2 falls back to English.
+Coverage varies with word list availability and with the model's ability to
+distinguish related languages. See `crates/lt/assets/README.md`.

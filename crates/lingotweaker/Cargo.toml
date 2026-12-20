@@ -26,6 +26,7 @@ categories = ["text-processing", "internationalization"]
 name = "lt"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lt-core = { path = "../lt-core", version = "0.2.8" }
 lt-tokenize = { path = "../lt-tokenize", version = "0.2.8" }
 lt-tagger = { path = "../lt-tagger", version = "0.2.8" }

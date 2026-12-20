@@ -10,6 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lt-core = { workspace = true }
 lt-tokenize = { workspace = true }
 lt-tagger = { workspace = true }

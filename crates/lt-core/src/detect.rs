@@ -12,8 +12,8 @@
 //!    is a release-time decision rather than an architectural one.
 //! 3. **Refiner** — see [`Refiner`]. A second opinion for the languages the
 //!    primary model is confidently wrong about.
-//! 4. **Gates** — length, confidence and margin. Below them the answer is
-//!    "unknown" rather than a guess.
+//! 4. **Gates** — confidence and margin, plus sufficient length or independent
+//!    agreement from common words on short inputs.
 //!
 //! The common case is deliberately conservative: a grammar checker sees
 //! fragments, not documents, and trigram models are weakest exactly there. An
@@ -34,6 +34,10 @@ use crate::Lang;
 pub const LEXICON_CONFIDENCE: f32 = 0.95;
 
 /// Thresholds below which detection abstains rather than guessing.
+///
+/// The original calibration below predates common-word confirmation. At the
+/// default length only, short inputs with at least five letters can also pass
+/// when the primary model and common words agree. See [`rank_and_detect`].
 ///
 /// Calibrated against the bundled models over the fixture corpus
 /// (`crates/lt/tests/detect_model.rs` sweeps both tables below). The length gate
@@ -61,7 +65,8 @@ pub const LEXICON_CONFIDENCE: f32 = 0.95;
 /// the model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gates {
-    /// Minimum [`significant_length`] before any answer is given.
+    /// Minimum [`significant_length`] for a statistical answer without
+    /// corroboration. Non-default values enforce a strict minimum.
     pub min_chars: usize,
     /// Minimum confidence in the leading candidate.
     pub min_confidence: f32,
@@ -287,7 +292,10 @@ impl Lexicon {
     /// should keep the sets disjoint; they are disjoint by construction for the
     /// languages this is built for.
     pub fn identify(&self, text: &str) -> Option<(Lang, usize)> {
-        let tokens = tokenize(text);
+        self.identify_tokens(&tokenize(text))
+    }
+
+    fn identify_tokens(&self, tokens: &[String]) -> Option<(Lang, usize)> {
         if tokens.is_empty() {
             return None;
         }
@@ -312,6 +320,12 @@ impl Lexicon {
 /// [`Lang::from_long_code`]; unknown ones are dropped rather than guessed at.
 pub trait Model {
     fn predict(&self, text: &str, k: usize) -> Vec<(String, f32)>;
+
+    /// Languages whose common-word lists include this lowercase token.
+    /// Models without a word index retain the strict length gate.
+    fn common_word_languages(&self, _word: &str) -> Vec<Lang> {
+        Vec::new()
+    }
 }
 
 /// A second opinion on the model's answer.
@@ -388,21 +402,74 @@ pub fn candidates(
     refiner: Option<&dyn Refiner>,
     gates: &Gates,
 ) -> Vec<Candidate> {
-    if let Some((lang, _)) = lexicon.identify(text) {
-        return vec![Candidate {
+    rank_and_detect(text, lexicon, model, refiner, gates, None).0
+}
+
+/// Each distinct word votes once for every language that lists it. A tie,
+/// including the absence of any known words, supplies no evidence.
+fn confirms(model: &dyn Model, tokens: &[String], language: Lang) -> bool {
+    let mut votes = HashMap::new();
+    for word in tokens.iter().collect::<HashSet<_>>() {
+        for lang in model.common_word_languages(word) {
+            *votes.entry(lang).or_insert(0) += 1;
+        }
+    }
+    votes
+        .remove(&language)
+        .is_some_and(|count| votes.values().all(|n| *n < count))
+}
+
+/// Return the ranking and decision together, including short-text evidence.
+/// A restriction may narrow the reported ranking but must never manufacture
+/// agreement by removing a stronger short-text candidate or a tied language.
+pub fn rank_and_detect(
+    text: &str,
+    lexicon: &Lexicon,
+    model: Option<&dyn Model>,
+    refiner: Option<&dyn Refiner>,
+    gates: &Gates,
+    restrict: Option<&[Lang]>,
+) -> (Vec<Candidate>, Option<Detection>) {
+    let tokens = tokenize(text);
+    let allowed = |lang| restrict.is_none_or(|languages| languages.contains(&lang));
+    let mut ranked = if let Some((lang, _)) = lexicon.identify_tokens(&tokens) {
+        vec![Candidate {
             lang,
             confidence: LEXICON_CONFIDENCE,
             source: Source::Lexicon,
-        }];
-    }
-    let Some(model) = model else {
-        return Vec::new();
+        }]
+    } else if let Some(model) = model {
+        if gates.min_chars == Gates::default().min_chars
+            && significant_length(text, gates.non_latin_weight) < gates.min_chars
+            && text.chars().filter(|c| c.is_alphabetic()).count() >= 5
+        {
+            // Normalize only the model input. Punctuation and case can change
+            // the top score substantially on fragments such as “Привет!”.
+            // The specialist refiner was trained on longer prose.
+            let mut primary = model_candidates(model, &tokens.join(" "), 5);
+            let hit = cleared_candidates(
+                &primary,
+                text,
+                &Gates {
+                    min_chars: 0,
+                    ..*gates
+                },
+            )
+            .filter(|hit| allowed(hit.language) && confirms(model, &tokens, hit.language));
+            primary.retain(|candidate| allowed(candidate.lang));
+            return (primary, hit);
+        }
+        let primary = model_candidates(model, text, 5);
+        refiner
+            .and_then(|r| r.refine(text, &primary, gates))
+            .filter(|ranking| !ranking.is_empty())
+            .unwrap_or(primary)
+    } else {
+        Vec::new()
     };
-    let primary = model_candidates(model, text, 5);
-    match refiner.and_then(|refiner| refiner.refine(text, &primary, gates)) {
-        Some(refined) if !refined.is_empty() => refined,
-        _ => primary,
-    }
+    ranked.retain(|candidate| allowed(candidate.lang));
+    let detected = cleared_candidates(&ranked, text, gates);
+    (ranked, detected)
 }
 
 /// Decide the language of `text`, or abstain.
@@ -416,19 +483,12 @@ pub fn detect(
     refiner: Option<&dyn Refiner>,
     gates: &Gates,
 ) -> Option<Detection> {
-    cleared_candidates(
-        &candidates(text, lexicon, model, refiner, gates),
-        text,
-        gates,
-    )
+    rank_and_detect(text, lexicon, model, refiner, gates, None).1
 }
 
-/// The leading candidate of an existing ranking, if it clears the gates.
-///
-/// Split out from [`detect`] for callers that already hold a ranking — a
-/// server that reports the candidates alongside the decision, or restricts them
-/// first, must not pay for a second prediction or keep a second copy of the
-/// gate rules.
+/// Apply the strict statistical gates to an existing ranking. This has no word
+/// index and cannot corroborate a short input. Use [`rank_and_detect`] for a
+/// complete decision, including when restricting the set of languages.
 pub fn cleared_candidates(ranked: &[Candidate], text: &str, gates: &Gates) -> Option<Detection> {
     let best = ranked.first()?;
 
