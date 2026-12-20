@@ -191,8 +191,10 @@ trap 'rm -f "$RUST"' EXIT
 
 EXTRA=()
 if [ "$LANG_ARG" = "en" ]; then
-  # the one documented deliberate divergence (docs/differences.md #1)
+  # Intentional punctuation normalization (docs/differences.md #1).
   EXTRA+=(--expect-field-diffs=ADVERB_VERB_ADVERB_REPETITION=1)
+  # English agreement and verb forms on 2572, 4819, 4994 and 8446 (#22).
+  EXTRA+=(--expect-field-diffs=MORFOLOGIK_RULE_EN_US=4)
 elif [ "$LANG_ARG" = "es" ]; then
   # documented deliberate divergence (docs/differences.md #8): the
   # hand-authored demonstrative-verb rules in es/rules/local.xml. The corpus

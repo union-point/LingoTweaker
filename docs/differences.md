@@ -838,3 +838,19 @@ prefers Russian while the word list favors Belarusian, so Rust abstains.
 The native detector reports no decision and v2 falls back to English.
 Coverage varies with word list availability and with the model's ability to
 distinguish related languages. See `crates/lt/assets/README.md`.
+
+## 22. English contextual spelling
+
+**Intentional, Rust more correct.** Rust preserves all 14,041 match locations in
+the 23,818-line English corpus. The four new differences belong to
+`MORFOLOGIK_RULE_EN_US`. On 2572, `has wone` calls for the participle
+`won`. On 4819, `will attened` calls for `attend`. On 4994, `to achive`
+calls for `achieve`. On 8446 the speller keeps the entire `committ on`
+span and puts `commit on` ahead of `commit ton`. Java puts `one`,
+`attended`, `active` and `commit ton` first, respectively. The remaining
+English difference is documented in section 1.
+
+```sh
+target/release/lt-cli check -l en 'We will attened school.'
+bash scripts/ci/parity.sh en
+```

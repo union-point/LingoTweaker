@@ -13,6 +13,8 @@
 //! messages, `cleanSuggestions`) with the suggestion pipeline from
 //! `calcSpellerSuggestions` (only/top/curated suggestions, speller1/2/3,
 //! hyphen suggestions, filters).
+mod context;
+use context::Choices;
 use lt_data::PathExt as _;
 
 use std::collections::{HashMap, HashSet};
@@ -22,9 +24,7 @@ use std::sync::{Arc, LazyLock};
 use lt_core::{AnalyzedTokenReadings, Match, Result, Suggestion, TextRange};
 
 use crate::wordutil::{is_punctuation_mark, split_compound};
-use lt_spell::morfologik::{
-    self, DictSource, MorfologikSpeller, MultiSpeller, SpellerMetadata, WeightedSuggestion,
-};
+use lt_spell::morfologik::{self, DictSource, MorfologikSpeller, MultiSpeller, SpellerMetadata};
 use lt_tagger::{DictionaryInfo, EnglishTagger};
 use regex::Regex;
 
@@ -88,8 +88,7 @@ pub struct SpellingRule {
     /// Memoized `calcSpellerSuggestions` results (Java caches the same data
     /// in `MorfologikMultiSpeller`/`MorfologikSpeller`); the error-tolerant
     /// FSA walk is the most expensive part of the spelling rule.
-    suggestion_cache:
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<Suggestion>>>>,
+    suggestion_cache: crate::correction::LexicalCache<String, Choices>,
 }
 
 impl SpellingRule {
@@ -169,7 +168,7 @@ impl SpellingRule {
                 "British English"
             },
             american_extras,
-            suggestion_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            suggestion_cache: Default::default(),
         };
 
         // `SpellingCheckRule.init`: ignore file, spelling file, additional
@@ -603,10 +602,11 @@ impl SpellingRule {
             .as_ref()
             .map(|m| m.suggestions.clone())
             .unwrap_or_default();
+        let mut lexical = None;
         if !prevent_further_suggestions {
             let mut joined = Vec::new();
             let cached = self.calc_speller_suggestions_cached(&clean_word);
-            for suggestion in cached.iter() {
+            for suggestion in &cached.values {
                 joined.push(Suggestion {
                     value: format!(
                         "{before_suggestion_str}{}{after_suggestion_str}",
@@ -614,6 +614,9 @@ impl SpellingRule {
                     ),
                     short_description: suggestion.short_description.clone(),
                 });
+            }
+            if word == clean_word && before_suggestion_str.is_empty() {
+                lexical = Some(cached);
             }
             let mut all = prev_suggestions;
             all.extend(joined);
@@ -664,6 +667,20 @@ impl SpellingRule {
                 }];
             }
             rule_match.suggestions = clean_suggestions(&rule_match.suggestions);
+            if rule_match.message == MESSAGE
+                && rule_matches_so_far.len() < crate::correction::MAX_WORDS
+            {
+                if let Some(choices) = lexical {
+                    self.rank_context(
+                        tokens,
+                        idx,
+                        rule_matches_so_far.last(),
+                        &choices,
+                        &after_suggestion_str,
+                        &mut rule_match,
+                    );
+                }
+            }
             rule_matches.push(rule_match);
         }
         rule_matches
@@ -770,79 +787,55 @@ impl SpellingRule {
     /// expensive and the same word recurs across lines/documents. The cache
     /// is bounded and never influences results (suggestions depend only on
     /// the word and the immutable configuration).
-    fn calc_speller_suggestions_cached(&self, word: &str) -> std::sync::Arc<Vec<Suggestion>> {
-        if let Ok(cache) = self.suggestion_cache.lock() {
-            if let Some(hit) = cache.get(word) {
-                return std::sync::Arc::clone(hit);
-            }
+    fn calc_speller_suggestions_cached(&self, word: &str) -> Arc<Choices> {
+        if let Some(hit) = self.suggestion_cache.get(word) {
+            return hit;
         }
-        let computed = std::sync::Arc::new(self.calc_speller_suggestions(word));
-        if let Ok(mut cache) = self.suggestion_cache.lock() {
-            if cache.len() >= 50_000 {
-                cache.clear();
-            }
-            cache.insert(word.to_string(), std::sync::Arc::clone(&computed));
-        }
+        let computed = Arc::new(self.calc_speller_suggestions(word));
+        self.suggestion_cache
+            .insert(word.to_owned(), &computed, computed.values.len());
         computed
     }
 
-    fn calc_speller_suggestions(&self, word: &str) -> Vec<Suggestion> {
-        if let Some(only) = self.only_suggestions(word) {
-            return only;
+    fn calc_speller_suggestions(&self, word: &str) -> Choices {
+        if let Some(values) = self.only_suggestions(word) {
+            return Choices::fixed(values);
         }
-        let mut default_suggestions: Vec<Suggestion> = self
+        let mut raw = self
             .speller1
-            .get_weighted_suggestions_from_default_dicts(word)
-            .into_iter()
-            .map(weighted_to_suggestion)
-            .collect();
-        let user_suggestions: Vec<Suggestion> = Vec::new();
-        let only_case_differs = default_suggestions
+            .get_weighted_suggestions_from_default_dicts(word);
+        let first = raw.len();
+        let mut second = first;
+        let only_case_differs = raw
             .first()
-            .is_some_and(|s| s.value.eq_ignore_ascii_case(word));
-        let full_results = false;
-        if word.chars().count() >= 3
-            && (only_case_differs || full_results || default_suggestions.is_empty())
-        {
-            default_suggestions.extend(
+            .is_some_and(|s| s.word.eq_ignore_ascii_case(word));
+        if word.chars().count() >= 3 && (only_case_differs || raw.is_empty()) {
+            raw.extend(
                 self.speller2
-                    .get_weighted_suggestions_from_default_dicts(word)
-                    .into_iter()
-                    .map(weighted_to_suggestion),
+                    .get_weighted_suggestions_from_default_dicts(word),
             );
-            if word.chars().count() >= 5 && (full_results || default_suggestions.is_empty()) {
-                default_suggestions.extend(
+            second = raw.len();
+            if word.chars().count() >= 5 && raw.is_empty() {
+                raw.extend(
                     self.speller3
-                        .get_weighted_suggestions_from_default_dicts(word)
-                        .into_iter()
-                        .map(weighted_to_suggestion),
+                        .get_weighted_suggestions_from_default_dicts(word),
                 );
             }
         }
-        let mut top_suggestions: Vec<Suggestion> = Vec::new();
-        if default_suggestions.is_empty() && user_suggestions.is_empty() && word.contains('-') {
-            self.add_hyphen_suggestions(&word.split('-').collect::<Vec<_>>(), &mut top_suggestions);
+        let mut values: Vec<_> = raw.iter().map(|s| suggestion(&s.word)).collect();
+        let mut top = Vec::new();
+        if values.is_empty() && word.contains('-') {
+            self.add_hyphen_suggestions(&word.split('-').collect::<Vec<_>>(), &mut top);
         }
-        top_suggestions.extend(self.additional_top_suggestions(&default_suggestions, word));
-        default_suggestions.splice(0..0, top_suggestions);
-        default_suggestions.extend(self.additional_suggestions(&default_suggestions, word));
-
-        if default_suggestions.is_empty() && user_suggestions.is_empty() {
-            return Vec::new();
-        }
-        let mut default_suggestions = self.filter_suggestions(default_suggestions);
-        let user_suggestions = dedupe(user_suggestions);
-        // orderSuggestions is the identity for English
-        if word.chars().count() > 4 {
-            user_suggestions
-                .into_iter()
-                .chain(default_suggestions.drain(..))
-                .collect()
+        top.extend(self.additional_top_suggestions(&values, word));
+        let curated = !top.is_empty();
+        values.splice(0..0, top);
+        values.extend(self.additional_suggestions(&values, word));
+        let values = self.filter_suggestions(values);
+        if curated {
+            Choices::fixed(values)
         } else {
-            default_suggestions
-                .drain(..)
-                .chain(user_suggestions)
-                .collect()
+            Choices::rankable(word, values, &raw, first, second)
         }
     }
 
@@ -1034,13 +1027,6 @@ impl SpellingRule {
     }
 }
 
-fn weighted_to_suggestion(s: WeightedSuggestion) -> Suggestion {
-    Suggestion {
-        value: s.word,
-        short_description: None,
-    }
-}
-
 fn suggestion(value: &str) -> Suggestion {
     Suggestion {
         value: value.to_string(),
@@ -1050,15 +1036,17 @@ fn suggestion(value: &str) -> Suggestion {
 
 /// `List.distinct()` over suggestions (`equals` = value + short description).
 fn dedupe(suggestions: Vec<Suggestion>) -> Vec<Suggestion> {
-    let mut seen = Vec::new();
-    let mut out = Vec::with_capacity(suggestions.len());
-    for s in suggestions {
-        if !seen.contains(&s) {
-            seen.push(s.clone());
-            out.push(s);
-        }
+    if suggestions.len() < 2 {
+        return suggestions;
     }
-    out
+    // Preserve the first occurrence and stable order without quadratic
+    // comparisons on long lists from the second and third edit tiers.
+    let mut seen = HashSet::with_capacity(suggestions.len());
+    suggestions
+        .iter()
+        .filter(|s| seen.insert((s.value.as_str(), s.short_description.as_deref())))
+        .cloned()
+        .collect()
 }
 
 /// `AbstractEnglishSpellerRule.cleanSuggestions`.
