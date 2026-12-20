@@ -74,7 +74,7 @@ pub struct SpellingRule {
     speller2: MultiSpeller,
     speller3: MultiSpeller,
     /// `SpellingCheckRule.wordsToBeIgnored` (case-sensitive, like Java)
-    ignore: HashSet<String>,
+    ignore: lt_core::compact::StringTable<()>,
     /// `SpellingCheckRule.wordsToBeProhibited`
     prohibit: HashSet<String>,
     converts_case: bool,
@@ -151,7 +151,7 @@ impl SpellingRule {
             speller1,
             speller2,
             speller3,
-            ignore: HashSet::new(),
+            ignore: Default::default(),
             prohibit: HashSet::new(),
             converts_case: true,
             tagger,
@@ -211,7 +211,7 @@ impl SpellingRule {
         for word in cache_word_list(path) {
             // English `tokenizeNewWords()` is false: keep multi-token lines
             // as one entry (they can never match a single token).
-            self.ignore.insert(word);
+            self.ignore.intern(&word, ());
         }
     }
 

@@ -10,6 +10,7 @@
 
 use lt_data::PathExt as _;
 
+use lt_core::compact::StringTable;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -111,14 +112,8 @@ pub struct MorfologikSpellingRule {
     speller1: MultiSpeller,
     speller2: MultiSpeller,
     speller3: MultiSpeller,
-    /// `SpellingCheckRule.wordsToBeIgnored` (case-sensitive, like Java)
-    ignore: HashSet<String>,
-    /// `SpellingCheckRule.antiPatterns`: multi-word word-list entries
-    /// (`addIgnoreWords` tokenizes the line; >1 token becomes an
-    /// `IGNORE_SPELLING` anti-pattern). Keyed by the first phrase token.
-    ignore_phrases: std::collections::HashMap<String, Vec<Vec<String>>>,
-    /// `SpellingCheckRule.wordsToBeProhibited`
-    prohibit: HashSet<String>,
+    lists: Arc<WordLists>,
+    plain_source: Arc<DictSource>,
     /// the base class does not call `setIgnoreTaggedWords()`
     ignore_tagged_words: bool,
     /// compiled `ignore_token_pattern` (`^(?:…)$` full match, like Java
@@ -128,8 +123,28 @@ pub struct MorfologikSpellingRule {
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Vec<Suggestion>>>>,
 }
 
+/// The standard and YO spellers use different binary dictionaries, but
+/// the same supplementary dictionary, ignore phrases and prohibitions.
+#[derive(Default)]
+struct WordLists {
+    ignore: StringTable<()>,
+    prohibit: HashSet<String>,
+    // A list of suffixes for each first token. Each record contains
+    // the previous record's offset, a length, then interned token IDs.
+    phrases: StringTable<u32>,
+    suffixes: Vec<u32>,
+}
+
 impl MorfologikSpellingRule {
     pub fn load(data_dir: &Path, config: MorfologikSpellerConfig) -> Result<Self> {
+        Self::load_with_lists(data_dir, config, None)
+    }
+
+    pub(crate) fn load_with_lists(
+        data_dir: &Path,
+        config: MorfologikSpellerConfig,
+        shared: Option<&Self>,
+    ) -> Result<Self> {
         let subdir = if config.dict_subdir.is_empty() {
             "hunspell"
         } else {
@@ -144,8 +159,12 @@ impl MorfologikSpellingRule {
         let binary = |distance: i32| -> MorfologikSpeller {
             MorfologikSpeller::from_source(Arc::clone(&binary_source), meta.clone(), distance)
         };
-        let lines = load_plain_text_dict_lines(data_dir, config.lang_dir, subdir);
-        let plain_source = Arc::new(DictSource::from_lines(&lines));
+        let plain_source = if let Some(shared) = shared {
+            shared.plain_source.clone()
+        } else {
+            let lines = load_plain_text_dict_lines(data_dir, config.lang_dir, subdir);
+            Arc::new(DictSource::from_lines(&lines))
+        };
         let plain = |distance: i32| -> MorfologikSpeller {
             MorfologikSpeller::from_source(Arc::clone(&plain_source), meta.clone(), distance)
         };
@@ -161,37 +180,41 @@ impl MorfologikSpellingRule {
             })?),
             None => None,
         };
-        let mut rule = Self {
+        let lists = if let Some(shared) = shared {
+            shared.lists.clone()
+        } else {
+            let mut lists = WordLists::default();
+            // `SpellingCheckRule.init`: ignore file, spelling file, additional
+            // spelling files (the global list), then the prohibit files.
+            for path in [
+                hunspell.join("ignore.txt"),
+                hunspell.join("spelling.txt"),
+                hunspell.join("spelling_custom.txt"),
+                data_dir.join("core/spelling_global.txt"),
+            ] {
+                lists.load_ignore(&path);
+            }
+            for path in [
+                hunspell.join("prohibit.txt"),
+                hunspell.join("prohibit_custom.txt"),
+            ] {
+                lists.load_prohibit(&path);
+            }
+            Arc::new(lists)
+        };
+        Ok(Self {
             config,
             binary_speller,
             defer_suggestions: false,
             speller1,
             speller2,
             speller3,
-            ignore: HashSet::new(),
-            ignore_phrases: std::collections::HashMap::new(),
-            prohibit: HashSet::new(),
+            lists,
+            plain_source,
             ignore_tagged_words,
             ignore_token_re,
             suggestion_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-        };
-        // `SpellingCheckRule.init`: ignore file, spelling file, additional
-        // spelling files (the global list), then the prohibit files.
-        for path in [
-            hunspell.join("ignore.txt"),
-            hunspell.join("spelling.txt"),
-            hunspell.join("spelling_custom.txt"),
-            data_dir.join("core/spelling_global.txt"),
-        ] {
-            rule.load_ignore(&path);
-        }
-        for path in [
-            hunspell.join("prohibit.txt"),
-            hunspell.join("prohibit_custom.txt"),
-        ] {
-            rule.load_prohibit(&path);
-        }
-        Ok(rule)
+        })
     }
 
     pub fn rule_id(&self) -> &str {
@@ -228,7 +251,9 @@ impl MorfologikSpellingRule {
             .filter(|s| !s.contains(' '))
             .collect()
     }
+}
 
+impl WordLists {
     fn load_ignore(&mut self, path: &Path) {
         for word in cache_word_list(path) {
             // `SpellingCheckRule.addIgnoreWords`: a multi-token line becomes a
@@ -242,12 +267,16 @@ impl MorfologikSpellingRule {
             .filter(|t| !t.trim().is_empty())
             .collect();
             if tokens.len() > 1 {
-                self.ignore_phrases
-                    .entry(tokens[0].clone())
-                    .or_default()
-                    .push(tokens);
+                let pos = self.suffixes.len() as u32;
+                let head = self.phrases.get_or_insert(&tokens[0], u32::MAX);
+                self.suffixes.push(*head);
+                *head = pos;
+                self.suffixes.push((tokens.len() - 1) as u32);
+                for token in &tokens[1..] {
+                    self.suffixes.push(self.phrases.intern(token, u32::MAX));
+                }
             } else {
-                self.ignore.insert(word);
+                self.ignore.intern(&word, ());
             }
         }
     }
@@ -257,7 +286,9 @@ impl MorfologikSpellingRule {
             self.prohibit.insert(word);
         }
     }
+}
 
+impl MorfologikSpellingRule {
     /// `MorfologikSpellerRule.isMisspelled(speller1, word)` (`checkCompound`
     /// is false).
     pub(crate) fn is_misspelled(&self, word: &str) -> bool {
@@ -285,15 +316,15 @@ impl MorfologikSpellingRule {
     }
 
     fn is_prohibited(&self, word: &str) -> bool {
-        self.prohibit.contains(word)
+        self.lists.prohibit.contains(word)
     }
 
     fn is_ignored_no_case(&self, word: &str) -> bool {
         let converts_case = true;
-        self.ignore.contains(word)
+        self.lists.ignore.contains(word)
             || (!morfologik::is_mixed_case(word)
                 && converts_case
-                && self.ignore.contains(&word.to_lowercase()))
+                && self.lists.ignore.contains(&word.to_lowercase()))
     }
 
     /// `SpellingCheckRule.ignoreWord(String)`.
@@ -310,7 +341,7 @@ impl MorfologikSpellingRule {
             return true;
         }
         if let Some(stripped) = word.strip_suffix('.') {
-            if !self.ignore.contains(word) {
+            if !self.lists.ignore.contains(word) {
                 return self.is_ignored_no_case(stripped);
             }
         }
@@ -368,23 +399,25 @@ impl MorfologikSpellingRule {
     /// `tokens`.
     fn phrase_ignored_flags(&self, tokens: &[&AnalyzedTokenReadings]) -> Vec<bool> {
         let mut flags = vec![false; tokens.len()];
-        if self.ignore_phrases.is_empty() {
+        let lists = &self.lists;
+        if lists.suffixes.is_empty() {
             return flags;
         }
         for i in 0..tokens.len() {
-            let Some(phrases) = self.ignore_phrases.get(tokens[i].surface()) else {
+            let Some(mut head) = lists.phrases.get(tokens[i].surface()).copied() else {
                 continue;
             };
-            for phrase in phrases {
-                if i + phrase.len() <= tokens.len()
-                    && phrase
+            while head != u32::MAX {
+                let record = &lists.suffixes[head as usize..];
+                head = record[0];
+                let n = record[1] as usize;
+                if i + n < tokens.len()
+                    && record[2..2 + n]
                         .iter()
                         .enumerate()
-                        .all(|(k, p)| tokens[i + k].surface() == p)
+                        .all(|(j, &id)| tokens[i + 1 + j].surface() == lists.phrases.key(id))
                 {
-                    for k in 0..phrase.len() {
-                        flags[i + k] = true;
-                    }
+                    flags[i..=i + n].fill(true);
                 }
             }
         }
