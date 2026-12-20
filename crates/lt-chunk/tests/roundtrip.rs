@@ -17,7 +17,7 @@ fn loads_models_and_chunks() {
     let mut tokens = make_tokens(&[
         "The", " ", "ten", " ", "books", " ", "are", " ", "late", ".",
     ]);
-    chunker.add_chunk_tags(&mut tokens);
+    chunker.add_chunk_tags(&mut tokens).unwrap();
     for t in &tokens {
         if !t.chunk_tags.is_empty() {
             println!("{} {:?}", t.surface(), t.chunk_tags);

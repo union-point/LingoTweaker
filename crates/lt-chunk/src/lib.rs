@@ -76,14 +76,14 @@ impl EnglishChunker {
     /// `EnglishChunker.addChunkTags`: runs OpenNLP tokenize → POS tag →
     /// chunk over the sentence and assigns chunk tags to the LT tokens
     /// (replacing any previous chunk tags, like `setChunkTags`).
-    pub fn add_chunk_tags(&self, tokens: &mut [AnalyzedTokenReadings]) {
+    pub fn add_chunk_tags(&self, tokens: &mut [AnalyzedTokenReadings]) -> Result<()> {
         let mut sentence = String::with_capacity(128);
         for t in tokens.iter() {
             sentence.push_str(t.surface());
         }
-        let opennlp_tokens = self.tokenize(&sentence);
-        let tags = self.pos_tag(&opennlp_tokens);
-        let chunks = self.chunk_tokens(&opennlp_tokens, &tags);
+        let opennlp_tokens = self.tokenize(&sentence)?;
+        let tags = self.pos_tag(&opennlp_tokens)?;
+        let chunks = self.chunk_tokens(&opennlp_tokens, &tags)?;
 
         // map OpenNLP tokens to LT token indices by exact whitespace-free
         // cumulative positions (EnglishChunker.getTokensWithTokenReadings)
@@ -136,38 +136,39 @@ impl EnglishChunker {
                 tokens[ti].chunk_tags = t.chunk_tags.clone();
             }
         }
+        Ok(())
     }
 
     /// Raw OpenNLP pipeline output for one sentence: (token, POS, chunk)
     /// triples, as `EnglishChunker.getChunkTagsForReadings` computes them
     /// (debug/oracle helper for `lt-cli`-side comparisons).
-    pub fn opennlp_tag_sentence(&self, sentence: &str) -> Vec<(String, String, String)> {
-        let tokens = self.tokenize(sentence);
-        let tags = self.pos_tag(&tokens);
-        let chunks = self.chunk_tokens(&tokens, &tags);
-        tokens
+    pub fn opennlp_tag_sentence(&self, sentence: &str) -> Result<Vec<(String, String, String)>> {
+        let tokens = self.tokenize(sentence)?;
+        let tags = self.pos_tag(&tokens)?;
+        let chunks = self.chunk_tokens(&tokens, &tags)?;
+        Ok(tokens
             .into_iter()
             .zip(tags)
             .zip(chunks)
             .map(|((t, p), c)| (t, p, c))
-            .collect()
+            .collect())
     }
 
     /// `EnglishChunker.tokenize`: TokenizerME over the sentence with the
     /// typographic apostrophe replaced (OpenNLP expects `'`).
-    fn tokenize(&self, sentence: &str) -> Vec<String> {
+    fn tokenize(&self, sentence: &str) -> Result<Vec<String>> {
         let cleaned = sentence.replace('’', "'");
-        tokenize_pos(&self.token_model, &cleaned)
+        Ok(tokenize_pos(&self.token_model, &cleaned)?
             .into_iter()
             .map(|s| cleaned[s.start..s.end].to_string())
-            .collect()
+            .collect())
     }
 
-    fn pos_tag(&self, tokens: &[String]) -> Vec<String> {
+    fn pos_tag(&self, tokens: &[String]) -> Result<Vec<String>> {
         pos::pos_tag(&self.pos_model, Some(&self.tagdict), tokens)
     }
 
-    fn chunk_tokens(&self, tokens: &[String], tags: &[String]) -> Vec<String> {
+    fn chunk_tokens(&self, tokens: &[String], tags: &[String]) -> Result<Vec<String>> {
         let tuples: Vec<TokenTag> = tokens
             .iter()
             .cloned()

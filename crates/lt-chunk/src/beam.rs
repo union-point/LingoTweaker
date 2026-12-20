@@ -10,6 +10,7 @@
 //! inner loop performs no per-candidate string allocation.
 
 use crate::model::{FeatureSink, GenericModel};
+use lt_core::Result;
 
 #[derive(Clone, Default)]
 pub struct Sequence {
@@ -64,7 +65,7 @@ type Beam = std::collections::BinaryHeap<HeapItem>;
 /// the current position given at most the two preceding predictions.
 /// The validation closure decides whether an outcome
 /// index may follow the current outcome sequence.
-pub type ContextFn<'a> = &'a (dyn Fn(usize, &[u32], &mut FeatureSink<'_>) + 'a);
+pub type ContextFn<'a> = &'a (dyn Fn(usize, &[u32], &mut FeatureSink<'_>) -> Result<()> + 'a);
 pub type ValidFn<'a, T> = &'a (dyn Fn(usize, &[T], &[u32], u32) -> bool + 'a);
 
 pub fn best_sequences<T>(
@@ -72,10 +73,10 @@ pub fn best_sequences<T>(
     beam_size: usize,
     sequence: &[T],
     model: &GenericModel,
-    prefix: impl Fn(usize, &mut FeatureSink<'_>),
+    prefix: impl Fn(usize, &mut FeatureSink<'_>) -> Result<()>,
     context: ContextFn<'_>,
     valid: ValidFn<'_, T>,
-) -> Vec<Sequence> {
+) -> Result<Vec<Sequence>> {
     const MIN_SEQUENCE_SCORE: f64 = -100_000.0;
     let mut prev: Beam = Beam::new();
     let mut next: Beam = Beam::new();
@@ -91,9 +92,9 @@ pub fn best_sequences<T>(
         // Cache the accumulator before the history-dependent suffix, preserving
         // the original addition order and all duplicate feature IDs.
         sink.clear();
-        prefix(i, &mut sink);
+        prefix(i, &mut sink)?;
         model.prior(&mut initial);
-        model.vote(&sink.ids, &mut initial);
+        model.vote(&sink.ids, &mut initial)?;
         histories.clear();
         let sz = beam_size.min(prev.len());
         for _ in 0..sz {
@@ -106,20 +107,22 @@ pub fn best_sequences<T>(
             // and heap insertion order still use each full history.
             let prev_two = &top.outcomes[i.saturating_sub(2)..];
             let key = (prev_two.first().copied(), prev_two.last().copied());
-            let slot = histories.iter().position(|&h| h == key).unwrap_or_else(|| {
+            let slot = if let Some(slot) = histories.iter().position(|&h| h == key) {
+                slot
+            } else {
                 let slot = histories.len();
                 histories.push(key);
                 let (sums, min) = &mut predictions[slot];
                 sink.clear();
-                context(i, prev_two, &mut sink);
+                context(i, prev_two, &mut sink)?;
                 sums.copy_from_slice(&initial);
-                model.vote(&sink.ids, sums);
+                model.vote(&sink.ids, sums)?;
                 GenericModel::normalize(sums);
                 sorted.copy_from_slice(sums);
                 sorted.sort_by(f64::total_cmp);
                 *min = sorted[sums.len().saturating_sub(beam_size)];
                 slot
-            });
+            };
             let (sums, min) = &predictions[slot];
             for (p, &score) in sums.iter().enumerate() {
                 if score >= *min {
@@ -155,5 +158,5 @@ pub fn best_sequences<T>(
             out.push(item.0);
         }
     }
-    out
+    Ok(out)
 }

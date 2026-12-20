@@ -3,7 +3,7 @@
 //!
 //! Usage: cargo run --release -p lt-chunk --example dump_chunks <sentences.txt>
 
-fn main() {
+fn main() -> lt_core::Result<()> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/en/models");
     let chunker = lt_chunk::EnglishChunker::load(&dir).expect("load OpenNLP models");
     let path = std::env::args().nth(1).expect("usage: dump_chunks <file>");
@@ -14,9 +14,10 @@ fn main() {
             continue;
         }
         println!("S\t{}", si + 1);
-        for (i, (tok, pos, chunk)) in chunker.opennlp_tag_sentence(line).into_iter().enumerate() {
+        for (i, (tok, pos, chunk)) in chunker.opennlp_tag_sentence(line)?.into_iter().enumerate() {
             let q = |s: &str| s.replace('\t', "\\t").replace('\n', "\\n");
             println!("C\t{}\t{}\t{}\t{}", i, q(&tok), pos, chunk);
         }
     }
+    Ok(())
 }

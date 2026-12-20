@@ -179,37 +179,43 @@ pub(crate) fn pos_pieces(index: usize, tokens: &[String]) -> PosPieces {
     }
 }
 
-fn pos_static(index: usize, pieces: &PosPieces, sink: &mut FeatureSink<'_>) {
+fn pos_static(index: usize, pieces: &PosPieces, sink: &mut FeatureSink<'_>) -> Result<()> {
     for f in &pieces.static_features {
-        sink.push(f);
+        sink.push(f)?;
     }
-    sink.push(&pieces.w);
+    sink.push(&pieces.w)?;
     if index >= 1 {
         if index >= 2 {
-            sink.push2("pp=", &pieces.prevprev);
+            sink.push2("pp=", &pieces.prevprev)?;
         } else {
-            sink.push2("pp=", SB);
+            sink.push2("pp=", SB)?;
         }
     }
-    sink.push(&pieces.n);
+    sink.push(&pieces.n)?;
     if let Some(nn) = &pieces.nn {
-        sink.push(nn);
+        sink.push(nn)?;
     }
+    Ok(())
 }
 
-pub(crate) fn pos_dynamic(sink: &mut FeatureSink<'_>, model: &GenericModel, preds: &[u32]) {
+pub(crate) fn pos_dynamic(
+    sink: &mut FeatureSink<'_>,
+    model: &GenericModel,
+    preds: &[u32],
+) -> Result<()> {
     let index = preds.len();
     if index >= 1 {
-        sink.push2("t=", model.outcome(preds[index - 1]));
+        sink.push2("t=", model.outcome(preds[index - 1]))?;
         if index >= 2 {
             sink.push4(
                 "t2=",
                 model.outcome(preds[index - 2]),
                 ",",
                 model.outcome(preds[index - 1]),
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// `DefaultPOSSequenceValidator`: if the tag dictionary knows the word, the
@@ -236,17 +242,16 @@ pub fn pos_tag(
     model: &GenericModel,
     dict: Option<&PosDictionary>,
     tokens: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let pieces: Vec<PosPieces> = (0..tokens.len()).map(|i| pos_pieces(i, tokens)).collect();
     let prefix = |i: usize, sink: &mut FeatureSink<'_>| pos_static(i, &pieces[i], sink);
-    let context = |_: usize, preds: &[u32], sink: &mut FeatureSink<'_>| {
-        pos_dynamic(sink, model, preds);
-    };
+    let context =
+        |_: usize, preds: &[u32], sink: &mut FeatureSink<'_>| pos_dynamic(sink, model, preds);
     let valid = |i: usize, toks: &[String], outcomes: &[u32], out: u32| {
         pos_valid(model, dict, i, toks, outcomes, out)
     };
-    let sequences = beam::best_sequences(1, 3, tokens, model, prefix, &context, &valid);
-    sequences
+    let sequences = beam::best_sequences(1, 3, tokens, model, prefix, &context, &valid)?;
+    Ok(sequences
         .into_iter()
         .next()
         .map(|s| {
@@ -255,5 +260,5 @@ pub fn pos_tag(
                 .map(|&o| model.outcome(o).to_string())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }

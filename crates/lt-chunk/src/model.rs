@@ -144,56 +144,53 @@ impl<'m> FeatureSink<'m> {
 
     /// Resolve a feature name and add it (duplicates are kept, like Java's
     /// `eval` adding a predicate's weights once per occurrence).
-    pub fn push(&mut self, feature: &str) {
-        if let Some(id) = self.model.pred_id(feature) {
+    pub fn push(&mut self, feature: &str) -> Result<()> {
+        if let Some(id) = self.model.pred_id(feature)? {
             self.ids.push(id);
         }
+        Ok(())
     }
 
-    pub fn push2(&mut self, a: &str, b: &str) {
+    pub fn push2(&mut self, a: &str, b: &str) -> Result<()> {
         self.buf.clear();
         self.buf.push_str(a);
         self.buf.push_str(b);
-        let id = self.model.pred_id(&self.buf);
+        let id = self.model.pred_id(&self.buf)?;
         if let Some(id) = id {
             self.ids.push(id);
         }
+        Ok(())
     }
 
-    pub fn push3(&mut self, a: &str, b: &str, c: &str) {
+    pub fn push3(&mut self, a: &str, b: &str, c: &str) -> Result<()> {
         self.buf.clear();
         self.buf.push_str(a);
         self.buf.push_str(b);
         self.buf.push_str(c);
-        let id = self.model.pred_id(&self.buf);
+        let id = self.model.pred_id(&self.buf)?;
         if let Some(id) = id {
             self.ids.push(id);
         }
+        Ok(())
     }
 
-    pub fn push4(&mut self, a: &str, b: &str, c: &str, d: &str) {
+    pub fn push4(&mut self, a: &str, b: &str, c: &str, d: &str) -> Result<()> {
         self.buf.clear();
         self.buf.push_str(a);
         self.buf.push_str(b);
         self.buf.push_str(c);
         self.buf.push_str(d);
-        let id = self.model.pred_id(&self.buf);
+        let id = self.model.pred_id(&self.buf)?;
         if let Some(id) = id {
             self.ids.push(id);
         }
+        Ok(())
     }
 
     /// Build `a + b + c` (used for the tokenizer's character predicates,
     /// where the pieces are single chars or `&str` names).
-    pub fn buf_push3(&mut self, a: &str, b: &str, c: &str) {
-        self.buf.clear();
-        self.buf.push_str(a);
-        self.buf.push_str(b);
-        self.buf.push_str(c);
-        let id = self.model.pred_id(&self.buf);
-        if let Some(id) = id {
-            self.ids.push(id);
-        }
+    pub fn buf_push3(&mut self, a: &str, b: &str, c: &str) -> Result<()> {
+        self.push3(a, b, c)
     }
 
     pub fn clear(&mut self) {
@@ -314,21 +311,22 @@ impl GenericModel {
     }
 
     /// Predicate index of a feature name (`null` when the model has none).
-    pub fn pred_id(&self, feature: &str) -> Option<u32> {
+    pub fn pred_id(&self, feature: &str) -> Result<Option<u32>> {
         if let Some(index) = &self.index {
             return index.id(feature);
         }
-        self.pred_index.get(feature).copied()
+        Ok(self.pred_index.get(feature).copied())
     }
 
     /// `GISModel.eval` with the uniform prior: log(1/numOutcomes) plus the
     /// weighted votes of all active predicates, then softmax. The prior
     /// constant cancels out but is kept for faithfulness. `sums` is filled
     /// with the normalized probabilities (len == num outcomes).
-    pub fn eval_ids(&self, ids: &[u32], sums: &mut [f64]) {
+    pub fn eval_ids(&self, ids: &[u32], sums: &mut [f64]) -> Result<()> {
         self.prior(sums);
-        self.vote(ids, sums);
+        self.vote(ids, sums)?;
         Self::normalize(sums);
+        Ok(())
     }
 
     pub(crate) fn prior(&self, sums: &mut [f64]) {
@@ -336,21 +334,21 @@ impl GenericModel {
         sums.fill(-(1.0 / self.num_outcomes() as f64).ln());
     }
 
-    pub(crate) fn vote(&self, ids: &[u32], sums: &mut [f64]) {
+    pub(crate) fn vote(&self, ids: &[u32], sums: &mut [f64]) -> Result<()> {
         if let Some(index) = &self.index {
-            index.add(ids, sums);
-        } else {
-            for &pid in ids {
-                let pid = pid as usize;
-                let range = self.starts[pid] as usize..self.starts[pid + 1] as usize;
-                for (&o, &weight) in self.outcomes[range.clone()]
-                    .iter()
-                    .zip(&self.weights[range])
-                {
-                    sums[o as usize] += weight;
-                }
+            return index.add(ids, sums);
+        }
+        for &pid in ids {
+            let pid = pid as usize;
+            let range = self.starts[pid] as usize..self.starts[pid + 1] as usize;
+            for (&o, &weight) in self.outcomes[range.clone()]
+                .iter()
+                .zip(&self.weights[range])
+            {
+                sums[o as usize] += weight;
             }
         }
+        Ok(())
     }
 
     pub(crate) fn normalize(sums: &mut [f64]) {
@@ -387,6 +385,10 @@ impl ModelFile {
     pub fn load(path: &Path) -> Result<Self> {
         let file = lt_data::fs::open(path)
             .map_err(|e| CoreError::Data(format!("cannot open {}: {e}", path.display())))?;
+        Self::from_reader(path, file)
+    }
+
+    fn from_reader(path: &Path, file: impl Read + std::io::Seek) -> Result<Self> {
         let mut zip = zip::ZipArchive::new(file).map_err(|e| {
             CoreError::Data(format!("{}: not an OpenNLP model: {e}", path.display()))
         })?;

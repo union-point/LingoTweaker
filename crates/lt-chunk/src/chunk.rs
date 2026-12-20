@@ -3,6 +3,7 @@
 
 use crate::beam;
 use crate::model::{FeatureSink, GenericModel};
+use lt_core::Result;
 
 /// `DefaultChunkerContextGenerator` — note the legacy quirk that `p_2`
 /// has no `=` separator (`"p_2" + preds[i - 2]`); reproduced exactly since
@@ -73,22 +74,23 @@ pub(crate) fn chunk_pieces(i: usize, toks: &[TokenTag]) -> ChunkPieces {
 }
 
 /// Outcome-independent chunk features, resolved once per position.
-pub(crate) fn chunk_static_ids(pieces: &ChunkPieces, sink: &mut FeatureSink<'_>) {
+pub(crate) fn chunk_static_ids(pieces: &ChunkPieces, sink: &mut FeatureSink<'_>) -> Result<()> {
     for f in [&pieces.w_2, &pieces.w_1, &pieces.w0, &pieces.w1, &pieces.w2] {
-        sink.push(f);
+        sink.push(f)?;
     }
-    sink.push2(&pieces.w_1, &pieces.w0);
-    sink.push2(&pieces.w0, &pieces.w1);
+    sink.push2(&pieces.w_1, &pieces.w0)?;
+    sink.push2(&pieces.w0, &pieces.w1)?;
     for f in [&pieces.t_2, &pieces.t_1, &pieces.t0, &pieces.t1, &pieces.t2] {
-        sink.push(f);
+        sink.push(f)?;
     }
-    sink.push2(&pieces.t_2, &pieces.t_1);
-    sink.push2(&pieces.t_1, &pieces.t0);
-    sink.push2(&pieces.t0, &pieces.t1);
-    sink.push2(&pieces.t1, &pieces.t2);
-    sink.push3(&pieces.t_2, &pieces.t_1, &pieces.t0);
-    sink.push3(&pieces.t_1, &pieces.t0, &pieces.t1);
-    sink.push3(&pieces.t0, &pieces.t1, &pieces.t2);
+    sink.push2(&pieces.t_2, &pieces.t_1)?;
+    sink.push2(&pieces.t_1, &pieces.t0)?;
+    sink.push2(&pieces.t0, &pieces.t1)?;
+    sink.push2(&pieces.t1, &pieces.t2)?;
+    sink.push3(&pieces.t_2, &pieces.t_1, &pieces.t0)?;
+    sink.push3(&pieces.t_1, &pieces.t0, &pieces.t1)?;
+    sink.push3(&pieces.t0, &pieces.t1, &pieces.t2)?;
+    Ok(())
 }
 
 /// Outcome-dependent chunk features (the `p_*` group); `preds` are the
@@ -98,7 +100,7 @@ pub(crate) fn chunk_dynamic(
     model: &GenericModel,
     pieces: &ChunkPieces,
     preds: &[u32],
-) {
+) -> Result<()> {
     let i = preds.len();
     let p_2 = if i < 2 {
         "p_2=bos".to_string()
@@ -110,28 +112,29 @@ pub(crate) fn chunk_dynamic(
     } else {
         format!("p_1={}", model.outcome(preds[i - 1]))
     };
-    sink.push(&p_2);
-    sink.push(&p_1);
-    sink.push2(&p_2, &p_1);
-    sink.push2(&p_1, &pieces.t_2);
-    sink.push2(&p_1, &pieces.t_1);
-    sink.push2(&p_1, &pieces.t0);
-    sink.push2(&p_1, &pieces.t1);
-    sink.push2(&p_1, &pieces.t2);
-    sink.push3(&p_1, &pieces.t_2, &pieces.t_1);
-    sink.push3(&p_1, &pieces.t_1, &pieces.t0);
-    sink.push3(&p_1, &pieces.t0, &pieces.t1);
-    sink.push3(&p_1, &pieces.t1, &pieces.t2);
-    sink.push4(&p_1, &pieces.t_2, &pieces.t_1, &pieces.t0);
-    sink.push4(&p_1, &pieces.t_1, &pieces.t0, &pieces.t1);
-    sink.push4(&p_1, &pieces.t0, &pieces.t1, &pieces.t2);
-    sink.push2(&p_1, &pieces.w_2);
-    sink.push2(&p_1, &pieces.w_1);
-    sink.push2(&p_1, &pieces.w0);
-    sink.push2(&p_1, &pieces.w1);
-    sink.push2(&p_1, &pieces.w2);
-    sink.push3(&p_1, &pieces.w_1, &pieces.w0);
-    sink.push3(&p_1, &pieces.w0, &pieces.w1);
+    sink.push(&p_2)?;
+    sink.push(&p_1)?;
+    sink.push2(&p_2, &p_1)?;
+    sink.push2(&p_1, &pieces.t_2)?;
+    sink.push2(&p_1, &pieces.t_1)?;
+    sink.push2(&p_1, &pieces.t0)?;
+    sink.push2(&p_1, &pieces.t1)?;
+    sink.push2(&p_1, &pieces.t2)?;
+    sink.push3(&p_1, &pieces.t_2, &pieces.t_1)?;
+    sink.push3(&p_1, &pieces.t_1, &pieces.t0)?;
+    sink.push3(&p_1, &pieces.t0, &pieces.t1)?;
+    sink.push3(&p_1, &pieces.t1, &pieces.t2)?;
+    sink.push4(&p_1, &pieces.t_2, &pieces.t_1, &pieces.t0)?;
+    sink.push4(&p_1, &pieces.t_1, &pieces.t0, &pieces.t1)?;
+    sink.push4(&p_1, &pieces.t0, &pieces.t1, &pieces.t2)?;
+    sink.push2(&p_1, &pieces.w_2)?;
+    sink.push2(&p_1, &pieces.w_1)?;
+    sink.push2(&p_1, &pieces.w0)?;
+    sink.push2(&p_1, &pieces.w1)?;
+    sink.push2(&p_1, &pieces.w2)?;
+    sink.push3(&p_1, &pieces.w_1, &pieces.w0)?;
+    sink.push3(&p_1, &pieces.w0, &pieces.w1)?;
+    Ok(())
 }
 
 /// `DefaultChunkerSequenceValidator`: `I-` outcomes must continue the same
@@ -156,16 +159,16 @@ fn chunk_valid(model: &GenericModel, outcomes: &[u32], outcome: u32) -> bool {
 
 /// `ChunkerME.chunk` (beam size 10). The beam's partial outcome sequence
 /// provides the previous predictions (`p_1`, `p_2` features).
-pub fn chunk(model: &GenericModel, toks: &[TokenTag]) -> Vec<String> {
+pub fn chunk(model: &GenericModel, toks: &[TokenTag]) -> Result<Vec<String>> {
     let pieces: Vec<ChunkPieces> = (0..toks.len()).map(|i| chunk_pieces(i, toks)).collect();
     let prefix = |i: usize, sink: &mut FeatureSink<'_>| chunk_static_ids(&pieces[i], sink);
     let context = |i: usize, preds: &[u32], sink: &mut FeatureSink<'_>| {
-        chunk_dynamic(sink, model, &pieces[i], preds);
+        chunk_dynamic(sink, model, &pieces[i], preds)
     };
     let valid =
         |_i: usize, _t: &[TokenTag], outcomes: &[u32], out: u32| chunk_valid(model, outcomes, out);
-    let sequences = beam::best_sequences(1, 10, toks, model, prefix, &context, &valid);
-    sequences
+    let sequences = beam::best_sequences(1, 10, toks, model, prefix, &context, &valid)?;
+    Ok(sequences
         .into_iter()
         .next()
         .map(|s| {
@@ -174,7 +177,7 @@ pub fn chunk(model: &GenericModel, toks: &[TokenTag]) -> Vec<String> {
                 .map(|&o| model.outcome(o).to_string())
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 pub struct TokenTag {
@@ -187,70 +190,72 @@ pub const SPLIT: &str = "T";
 
 /// `DefaultTokenContextGenerator` (no induced abbreviations). Features are
 /// resolved to predicate ids through a reusable [`FeatureSink`].
-pub fn token_context(sink: &mut FeatureSink<'_>, sentence: &str, index: usize) {
+pub fn token_context(sink: &mut FeatureSink<'_>, sentence: &str, index: usize) -> Result<()> {
     let chars: Vec<char> = sentence.chars().collect();
     let prefix: String = chars[..index].iter().collect();
     let suffix: String = chars[index..].iter().collect();
-    sink.push2("p=", &prefix);
-    sink.push2("s=", &suffix);
+    sink.push2("p=", &prefix)?;
+    sink.push2("s=", &suffix)?;
     if index > 0 {
-        add_char_preds(sink, "p1", chars[index - 1]);
+        add_char_preds(sink, "p1", chars[index - 1])?;
         if index > 1 {
-            add_char_preds(sink, "p2", chars[index - 2]);
+            add_char_preds(sink, "p2", chars[index - 2])?;
             sink.buf_push3(
                 "p21=",
                 &chars[index - 2].to_string(),
                 &chars[index - 1].to_string(),
-            );
+            )?;
         } else {
-            sink.push("p2=bok");
+            sink.push("p2=bok")?;
         }
         sink.buf_push3(
             "p1f1=",
             &chars[index - 1].to_string(),
             &chars[index].to_string(),
-        );
+        )?;
     } else {
-        sink.push("p1=bok");
+        sink.push("p1=bok")?;
     }
-    add_char_preds(sink, "f1", chars[index]);
+    add_char_preds(sink, "f1", chars[index])?;
     if index + 1 < chars.len() {
-        add_char_preds(sink, "f2", chars[index + 1]);
+        add_char_preds(sink, "f2", chars[index + 1])?;
         sink.buf_push3(
             "f12=",
             &chars[index].to_string(),
             &chars[index + 1].to_string(),
-        );
+        )?;
     } else {
-        sink.push("f2=bok");
+        sink.push("f2=bok")?;
     }
     if chars.first() == Some(&'&') && chars.last() == Some(&';') {
-        sink.push("cc");
+        sink.push("cc")?;
     }
     // pabb requires induced abbreviations (absent in this model)
+    Ok(())
 }
 
-fn add_char_preds(sink: &mut FeatureSink<'_>, key: &str, c: char) {
+fn add_char_preds(sink: &mut FeatureSink<'_>, key: &str, c: char) -> Result<()> {
     let cbuf = c.to_string();
-    sink.buf_push3(key, "=", &cbuf);
+    sink.buf_push3(key, "=", &cbuf)?;
     if c.is_alphabetic() {
-        sink.buf_push3(key, "_", "alpha");
+        sink.buf_push3(key, "_", "alpha")?;
         if c.is_uppercase() {
-            sink.buf_push3(key, "_", "caps");
+            sink.buf_push3(key, "_", "caps")?;
         }
     } else if c.is_numeric() {
-        sink.buf_push3(key, "_", "num");
+        sink.buf_push3(key, "_", "num")?;
     } else if c.is_whitespace() {
-        sink.buf_push3(key, "_", "ws");
+        sink.buf_push3(key, "_", "ws")?;
     } else {
         match c {
-            '.' | '?' | '!' => sink.buf_push3(key, "_", "eos"),
-            '`' | '"' | '\'' => sink.buf_push3(key, "_", "quote"),
-            '[' | '{' | '(' => sink.buf_push3(key, "_", "lp"),
-            ']' | '}' | ')' => sink.buf_push3(key, "_", "rp"),
+            '.' | '?' | '!' => sink.buf_push3(key, "_", "eos")?,
+            '`' | '"' | '\'' => sink.buf_push3(key, "_", "quote")?,
+            '[' | '{' | '(' => sink.buf_push3(key, "_", "lp")?,
+            ']' | '}' | ')' => sink.buf_push3(key, "_", "rp")?,
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// A tokenizer output span (char offsets, like `opennlp.tools.util.Span`).
@@ -262,7 +267,7 @@ pub struct Span {
 
 /// `TokenizerME.tokenizePos` (greedy per-character split decisions;
 /// `useAlphaNumericOptimization=true` with `^[A-Za-z0-9]+$`).
-pub fn tokenize_pos(model: &GenericModel, sentence: &str) -> Vec<Span> {
+pub fn tokenize_pos(model: &GenericModel, sentence: &str) -> Result<Vec<Span>> {
     let chars: Vec<(usize, char)> = sentence.char_indices().collect();
     let mut tokens: Vec<Span> = Vec::new();
     let mut probs: Vec<f64> = Vec::new();
@@ -309,8 +314,8 @@ pub fn tokenize_pos(model: &GenericModel, sentence: &str) -> Vec<Span> {
         let mut sums = vec![0.0f64; model.num_outcomes()];
         for (ci, &byte_pos) in char_offsets.iter().enumerate().skip(1) {
             sink.clear();
-            token_context(&mut sink, tok, ci);
-            model.eval_ids(&sink.ids, &mut sums);
+            token_context(&mut sink, tok, ci)?;
+            model.eval_ids(&sink.ids, &mut sums)?;
             let best = model.best_outcome(&sums);
             token_prob *= sums[best];
             if model.outcome(best as u32) == SPLIT {
@@ -326,7 +331,7 @@ pub fn tokenize_pos(model: &GenericModel, sentence: &str) -> Vec<Span> {
         tokens.push(Span { start, end: e });
         probs.push(token_prob);
     }
-    tokens
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -348,7 +353,7 @@ mod tests {
             eprintln!("skipping: no vendored models");
             return;
         };
-        let spans = tokenize_pos(&model, "He walk to the building every day.");
+        let spans = tokenize_pos(&model, "He walk to the building every day.").unwrap();
         let toks: Vec<&str> = spans
             .iter()
             .map(|s| &"He walk to the building every day."[s.start..s.end])
