@@ -41,6 +41,9 @@ curl -s -X POST localhost:8081/v2/check -d 'text=Hello+world.&language=en-US'
 The engine reads data from `LT_DATA_DIR` (a data directory or a `.pack`/
 `.pack.gz` file), or `./data` when run inside the repository.
 
+See [Performance and memory usage](docs/performance.md) for native server
+benchmarks and how to keep the English model indexes when moving `lt-cli`.
+
 Build the minimal browser demo (needs `rustup target add wasm32-unknown-unknown`
 and [wasm-pack](https://rustwasm.github.io/wasm-pack/)):
 
