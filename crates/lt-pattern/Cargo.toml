@@ -13,5 +13,6 @@ lt-data = { workspace = true }
 quick-xml = { workspace = true }
 serde = { workspace = true }
 regex = { workspace = true }
+regex-automata = "0.4"
 fancy-regex = { workspace = true }
 rustc-hash = { workspace = true }

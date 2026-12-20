@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use lt_core::Result;
 use quick_xml::events::{attributes::Attribute, Event};
 use quick_xml::Reader;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub mod filters;
 pub mod matcher;
@@ -30,7 +30,7 @@ pub use matcher::{
 };
 pub use unify::{EquivalenceConfig, Unifier};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Example {
     pub text: String,
     /// true for `type="correct"` examples.
@@ -46,7 +46,7 @@ pub struct Example {
     pub outputform: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleDef {
     /// `id` attribute of the `<rule>` or `<rulegroup>` element.
     pub id: String,
@@ -115,7 +115,7 @@ pub struct RuleDef {
     pub source_file: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CategoryDef {
     pub id: String,
     pub name: String,
@@ -126,7 +126,7 @@ pub struct CategoryDef {
 
 /// A `<regexp>` rule: the pattern is matched directly against the sentence
 /// text (LT `RegexPatternRule`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegexpSpec {
     pub pattern: String,
     pub case_sensitive: bool,
@@ -138,7 +138,7 @@ pub struct RegexpSpec {
 }
 
 /// A `<filter class="..." args="..."/>` element of a rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterSpec {
     /// fully qualified Java class name
     pub class: String,
@@ -147,7 +147,7 @@ pub struct FilterSpec {
 }
 
 /// A single `<exception>` inside a pattern token.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExceptionSpec {
     pub text: Option<String>,
     pub regexp: bool,
@@ -168,7 +168,7 @@ pub struct ExceptionSpec {
 }
 
 /// One `<token>` of a `<pattern>` (matched against AnalyzedTokenReadings).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PatternToken {
     pub text: Option<String>,
     pub regexp: bool,
@@ -225,7 +225,7 @@ pub struct PatternToken {
 /// `<match>` reference inside a pattern token (Java `Match`): the token is
 /// matched against the surface of an earlier matched token of the same rule
 /// attempt (`no` is 0-based, relative to the match start).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MatchSpec {
     pub no: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,7 +244,7 @@ pub struct MatchSpec {
 
 /// One `<equivalence>` of a top-level `<unification feature="...">`
 /// definition: `<equivalence type="..."><token .../></equivalence>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EquivalenceDef {
     pub feature: String,
     pub type_name: String,
@@ -252,14 +252,14 @@ pub struct EquivalenceDef {
 }
 
 /// Configuration of one `<match/>` element (LT `rules.patterns.Match`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchRefSpec {
     /// 1-based pattern token reference (`no` attribute)
     pub no: usize,
     /// number of pattern tokens the referenced element spans (Java
     /// `PatternRule.elementNo`): >1 for a `<phraseref>` element, so the
     /// rendering concatenates the whole phrase
-    #[serde(skip_serializing_if = "is_one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub phrase_len: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub postag: Option<String>,
@@ -281,6 +281,10 @@ pub struct MatchRefSpec {
     pub include_skipped: String,
     /// suppress suggestions that are not tagged by the speller
     pub suppress_misspelled: bool,
+}
+
+fn one() -> usize {
+    1
 }
 
 fn is_one(n: &usize) -> bool {
@@ -307,7 +311,7 @@ impl Default for MatchRefSpec {
 }
 
 /// Part of a `<suggestion>`: literal text or a `<match no>` token reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SuggestionPart {
     Literal(String),
     MatchRef(MatchRefSpec),
@@ -316,7 +320,7 @@ pub enum SuggestionPart {
 /// A `<match no="N">` element inside a rule message: the `\N` placeholder
 /// carries the element's transforms (`PatternRuleMatcher.formatMatches`
 /// applies them to the message text as well).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageMatchRef {
     /// Byte offset of the `\` placeholder in `RuleDef.message`.
     pub offset: usize,
@@ -324,7 +328,7 @@ pub struct MessageMatchRef {
 }
 
 /// A `<wd lemma pos>` child of a `<disambig>` element.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WdReading {
     pub token: String,
     pub lemma: Option<String>,
@@ -334,7 +338,7 @@ pub struct WdReading {
 /// A `<match no="..." postag="..." postag_regexp="yes"/>` child of a
 /// `<disambig>` element: keeps only the readings selected by the match
 /// (`DisambiguationPatternRuleReplacer` REPLACE with a match element).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisambigMatchFilter {
     pub postag: Option<String>,
     pub postag_regexp: bool,
@@ -347,7 +351,7 @@ pub struct DisambigMatchFilter {
 }
 
 /// A `<disambig action="...">` element of a disambiguation rule.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisambigAction {
     /// add | addchunk | filter | remove | replace | unify | immunize |
     /// ignore_spelling | filterall (missing action attr means replace)
@@ -359,7 +363,7 @@ pub struct DisambigAction {
     pub filter_match: Option<DisambigMatchFilter>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Pattern {
     pub tokens: Vec<PatternToken>,
     /// 0-based index of the first token inside `<marker>`, if any
@@ -374,7 +378,7 @@ pub struct Pattern {
     pub raw_pos: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Grammar {
     pub rules: Vec<RuleDef>,
     pub categories: Vec<CategoryDef>,
@@ -392,7 +396,16 @@ pub struct Grammar {
 
 impl Grammar {
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self> {
-        Loader::run(path.as_ref())
+        Loader::run(path.as_ref(), None)
+    }
+
+    /// Deliver completed rules in bounded batches. The returned grammar
+    /// retains its categories and definitions, with only the count of rules.
+    pub fn load_batches(
+        path: impl AsRef<Path>,
+        mut batch: impl FnMut(&mut Grammar),
+    ) -> Result<Self> {
+        Loader::run(path.as_ref(), Some(&mut batch))
     }
 
     pub fn examples(&self) -> impl Iterator<Item = (&RuleDef, &Example)> {
@@ -1160,7 +1173,7 @@ struct Loader {
 }
 
 impl Loader {
-    fn run(path: &Path) -> Result<Grammar> {
+    fn run(path: &Path, mut batch: Option<&mut dyn FnMut(&mut Grammar)>) -> Result<Grammar> {
         // Entity values may contain markup (`&it_s;` expands to a
         // `<suggestion>` element in Java SAX); preprocess the file so
         // quick-xml sees the expanded markup (`preprocess_entities`).
@@ -1168,6 +1181,7 @@ impl Loader {
             lt_core::CoreError::Data(format!("cannot open {}: {e}", path.display()))
         })?;
         let expanded = preprocess_entities(&raw, path.parent());
+        drop(raw);
         let mut reader = Reader::from_str(&expanded);
         reader.config_mut().trim_text(false);
         let mut loader = Loader {
@@ -1350,9 +1364,21 @@ impl Loader {
                 }
                 _ => {}
             }
+            if loader.grammar.rules.len() >= 256 {
+                if let Some(consume) = &mut batch {
+                    loader.grammar.rules_loaded += loader.grammar.rules.len();
+                    consume(&mut loader.grammar);
+                    loader.grammar.rules.clear();
+                }
+            }
             buf.clear();
         }
         loader.finish_pending();
+        if let Some(consume) = batch {
+            loader.grammar.rules_loaded += loader.grammar.rules.len();
+            consume(&mut loader.grammar);
+            loader.grammar.rules = Vec::new();
+        }
         Ok(loader.grammar)
     }
 

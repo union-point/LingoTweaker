@@ -13,6 +13,7 @@
 use fancy_regex::Regex as FancyRegex;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use lt_core::{AnalyzedToken, AnalyzedTokenReadings, TextRange};
 
@@ -31,11 +32,8 @@ thread_local! {
         const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Upper bound for `skip="-1"` (unlimited) gaps.
-const MAX_GAP: i32 = 30;
-
 pub struct CompiledPattern {
-    pub tokens: Vec<CompiledToken>,
+    pub tokens: Vec<Arc<CompiledToken>>,
     pub marker_start: Option<usize>,
     pub marker_end: Option<usize>,
     /// minimum number of tokens a match consumes
@@ -76,7 +74,7 @@ pub struct CompiledToken {
     /// fast path for regexps whose complete value set is known
     /// (`StringMatcher.getPossibleRegexpValues`); values are lowercased when
     /// the matcher is case-insensitive
-    pub(crate) value_set: Option<(TextSet, bool)>,
+    pub(crate) value_set: Option<Box<(TextSet, bool)>>,
     negate: bool,
     pub postag: Option<PosTagMatcher>,
     /// raw `postag` attribute (Java `PatternToken.getPOStag`; the
@@ -86,8 +84,6 @@ pub struct CompiledToken {
     pos_unknown: bool,
     negate_pos: bool,
     inflected: bool,
-    gap_min: i32,
-    gap_max: i32,
     /// element itself may match zero tokens (LT min="0")
     optional: bool,
     /// LT `maxOccurrence` (1 = single token; the element is matched as a
@@ -110,7 +106,7 @@ pub struct CompiledToken {
     /// LT `spacebefore` test (`None` = ignore)
     spacebefore: Option<bool>,
     /// `<match no="N">` reference (resolved per match attempt)
-    match_ref: Option<CompiledMatchRef>,
+    match_ref: Option<Box<CompiledMatchRef>>,
     /// the token's text matcher was built from a regexp (`regexp="yes"`)
     regexp: bool,
     case_sensitive: bool,
@@ -132,7 +128,7 @@ pub struct CompiledException {
     /// fast path for non-regexp text matchers: literal + case_sensitive
     pub(crate) literal: Option<(String, bool)>,
     /// fast path for regexps whose complete value set is known
-    pub(crate) value_set: Option<(TextSet, bool)>,
+    pub(crate) value_set: Option<Box<(TextSet, bool)>>,
     pub postag: Option<PosTagMatcher>,
     /// `postag` matches the special `UNKNOWN` tag (precomputed)
     pos_unknown: bool,
@@ -146,9 +142,17 @@ pub struct CompiledException {
 /// Text/postag matcher: the `regex` crate when the pattern is supported
 /// (fast, same leftmost-first semantics), else `fancy-regex` for lookaround
 /// and backreferences.
+#[derive(Debug, Clone)]
 pub enum TextRegex {
     Fast(regex::Regex),
     Fancy(FancyRegex),
+    /// Most token expressions belong to rules eliminated by hints. Validate
+    /// them at load time, but only keep a program after its first search.
+    Deferred {
+        source: Box<str>,
+        unknown: bool,
+        program: std::sync::OnceLock<regex_automata::meta::Regex>,
+    },
 }
 
 impl TextRegex {
@@ -156,24 +160,18 @@ impl TextRegex {
         match self {
             TextRegex::Fast(re) => re.is_match(s),
             TextRegex::Fancy(re) => re.is_match(s).unwrap_or(false),
-        }
-    }
-}
-
-impl Clone for TextRegex {
-    fn clone(&self) -> Self {
-        match self {
-            TextRegex::Fast(re) => TextRegex::Fast(re.clone()),
-            TextRegex::Fancy(re) => TextRegex::Fancy(re.clone()),
-        }
-    }
-}
-
-impl std::fmt::Debug for TextRegex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TextRegex::Fast(re) => f.debug_tuple("Fast").field(re).finish(),
-            TextRegex::Fancy(re) => f.debug_tuple("Fancy").field(re).finish(),
+            TextRegex::Deferred {
+                source,
+                unknown,
+                program,
+            } => {
+                if s == "UNKNOWN" {
+                    return *unknown;
+                }
+                program
+                    .get_or_init(|| token_regex(source).expect("validated expression"))
+                    .is_match(s)
+            }
         }
     }
 }
@@ -236,6 +234,23 @@ fn compile_regex_fast(
     Ok(compiled)
 }
 
+// Searches here are boolean, over individual tokens. Avoid a second
+// automaton for reverse searches, capture tables and a per-pattern DFA.
+fn token_regex(s: &str) -> Option<regex_automata::meta::Regex> {
+    use regex_automata::{meta::Regex, nfa::thompson::WhichCaptures};
+    Regex::builder()
+        .configure(
+            Regex::config()
+                .dfa(false)
+                .onepass(false)
+                .hybrid(false)
+                .which_captures(WhichCaptures::None)
+                .nfa_size_limit(Some(10 * (1 << 20))),
+        )
+        .build(s)
+        .ok()
+}
+
 fn compile_regex_uncached(
     pattern: &str,
     case_sensitive: bool,
@@ -295,9 +310,13 @@ fn compile_regex_uncached(
             .map(TextRegex::Fancy)
             .map_err(|e| e.to_string());
     }
-    match regex::Regex::new(&s) {
-        Ok(re) => Ok(TextRegex::Fast(re)),
-        Err(_) => FancyRegex::new(&s)
+    match token_regex(&s) {
+        Some(re) => Ok(TextRegex::Deferred {
+            source: s.into_boxed_str(),
+            unknown: re.is_match("UNKNOWN"),
+            program: Default::default(),
+        }),
+        None => FancyRegex::new(&s)
             .map(TextRegex::Fancy)
             .map_err(|e| e.to_string()),
     }
@@ -956,7 +975,7 @@ fn compile_text_matcher(
     (
         Option<std::sync::Arc<TextRegex>>,
         Option<(String, bool)>,
-        Option<(TextSet, bool)>,
+        Option<Box<(TextSet, bool)>>,
     ),
     String,
 > {
@@ -980,7 +999,7 @@ fn compile_text_matcher(
             } else {
                 values.iter().map(|v| v.to_lowercase()).collect()
             };
-            Ok((None, None, Some((set, case_sensitive))))
+            Ok((None, None, Some(Box::new((set, case_sensitive)))))
         }
         None => Ok((
             Some(compile_regex_fast(text, case_sensitive, true)?),
@@ -1067,8 +1086,6 @@ pub(crate) fn compile_token(t: &PatternToken) -> Result<CompiledToken, String> {
         postag_source: t.postag.clone(),
         negate_pos: t.negate_pos,
         inflected: t.inflected,
-        gap_min: 0,
-        gap_max: 0,
         optional: t.min == Some(0),
         max_occurrence: t.max.unwrap_or(1),
         chunk: match (&t.chunk, &t.chunk_re) {
@@ -1083,14 +1100,16 @@ pub(crate) fn compile_token(t: &PatternToken) -> Result<CompiledToken, String> {
         in_marker: t.in_marker,
         skip: t.skip.unwrap_or(0),
         spacebefore: t.spacebefore,
-        match_ref: t.match_ref.as_ref().map(|m| CompiledMatchRef {
-            no: m.no,
-            template: t.text.clone().unwrap_or_default(),
-            case_conversion: m.case_conversion.clone(),
-            setpos: m.setpos,
-            postag: m.postag.clone(),
-            regexp_match: m.regexp_match.clone(),
-            regexp_replace: m.regexp_replace.clone(),
+        match_ref: t.match_ref.as_ref().map(|m| {
+            Box::new(CompiledMatchRef {
+                no: m.no,
+                template: t.text.clone().unwrap_or_default(),
+                case_conversion: m.case_conversion.clone(),
+                setpos: m.setpos,
+                postag: m.postag.clone(),
+                regexp_match: m.regexp_match.clone(),
+                regexp_replace: m.regexp_replace.clone(),
+            })
         }),
         regexp: t.regexp,
         case_sensitive: t.case_sensitive,
@@ -1103,30 +1122,69 @@ pub(crate) fn compile_token(t: &PatternToken) -> Result<CompiledToken, String> {
     })
 }
 
-/// Compile one concrete element sequence (no OR groups) into a pattern.
+/// Share identical matchers across rules, including expanded phrases,
+/// alternatives and inherited antipatterns. The memoization keys only live
+/// while the grammar is being compiled.
+#[derive(Default)]
+pub struct PatternCompiler {
+    tokens: HashMap<PatternToken, Arc<CompiledToken>, rustc_hash::FxBuildHasher>,
+    antipatterns: HashMap<crate::Pattern, Vec<Arc<CompiledPattern>>, rustc_hash::FxBuildHasher>,
+}
+
+impl PatternCompiler {
+    pub fn antipattern(&mut self, p: &crate::Pattern) -> &[Arc<CompiledPattern>] {
+        if !self.antipatterns.contains_key(p) {
+            let patterns = self
+                .compile(&p.tokens, p.marker_start, p.marker_end)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            self.antipatterns.insert(p.clone(), patterns);
+        }
+        &self.antipatterns[p]
+    }
+
+    pub fn compile(
+        &mut self,
+        pt: &[PatternToken],
+        start: Option<usize>,
+        end: Option<usize>,
+    ) -> Result<Vec<CompiledPattern>, String> {
+        let mut compile = |seq: &[PatternToken]| {
+            let mut pattern = compile_sequence(seq, start, end, Some(self))?;
+            pattern.anchor = pattern_hints(seq).2;
+            Ok(pattern)
+        };
+        if pt.iter().all(|t| t.or_group.is_empty()) {
+            return Ok(vec![compile(pt)?]);
+        }
+        expand_or_groups(pt)
+            .iter()
+            .map(|seq| compile(seq))
+            .collect()
+    }
+}
+
 fn compile_sequence(
     pt: &[PatternToken],
     marker_start: Option<usize>,
     marker_end: Option<usize>,
+    mut compiler: Option<&mut PatternCompiler>,
 ) -> Result<CompiledPattern, String> {
-    let mut tokens = Vec::new();
-    for (i, t) in pt.iter().enumerate() {
-        let mut token = compile_token(t)?;
-        // LT: `skip` on the previous token controls the gap before this one
-        // (`max` is a repetition count of the element itself, matched as a
-        // consecutive run in `try_from`)
-        let gap_max = if i == 0 {
-            0
-        } else {
-            match pt[i - 1].skip {
-                Some(-1) => MAX_GAP,
-                Some(skip) => skip,
-                None => 0,
+    let mut tokens = Vec::with_capacity(pt.len());
+    for t in pt {
+        if let Some(pool) = &mut compiler {
+            if let Some(existing) = pool.tokens.get(t) {
+                tokens.push(existing.clone());
+                continue;
             }
-        };
-        token.gap_min = 0;
-        token.gap_max = gap_max;
-        tokens.push(token);
+            let token = Arc::new(compile_token(t)?);
+            pool.tokens.insert(t.clone(), token.clone());
+            tokens.push(token);
+        } else {
+            tokens.push(Arc::new(compile_token(t)?));
+        }
     }
     let has_unification = tokens.iter().any(|t| t.unification.is_some());
     let min_len = tokens.iter().filter(|t| !t.optional).count();
@@ -1194,7 +1252,7 @@ pub fn compile_patterns(
     expand_or_groups(pt)
         .iter()
         .map(|seq| {
-            let mut compiled = compile_sequence(seq, marker_start, marker_end)?;
+            let mut compiled = compile_sequence(seq, marker_start, marker_end, None)?;
             compiled.anchor = pattern_hints(seq).2;
             Ok(compiled)
         })
@@ -1208,7 +1266,12 @@ pub fn compile_pattern(
     marker_start: Option<usize>,
     marker_end: Option<usize>,
 ) -> Result<CompiledPattern, String> {
-    compile_sequence(&expand_or_groups(pt).remove(0), marker_start, marker_end)
+    compile_sequence(
+        &expand_or_groups(pt).remove(0),
+        marker_start,
+        marker_end,
+        None,
+    )
 }
 
 /// Expand `\N` back-references in rule messages and suggestions. `resolve`
@@ -2408,7 +2471,7 @@ fn try_from<T: Deref<Target = AnalyzedTokenReadings>>(
             unified,
         });
     }
-    let base_token = &pattern.tokens[i];
+    let base_token = &*pattern.tokens[i];
     // `<match no="N">` elements are compiled per attempt against the
     // referenced token (`PatternTokenMatcher.resolveReference`)
     let first_matched = positions.iter().flatten().copied().next();
@@ -2651,7 +2714,7 @@ fn next_element_matches_at<T: Deref<Target = AnalyzedTokenReadings>>(
         return false;
     }
     for k2 in i + 1..pattern.tokens.len() {
-        let next_token = &pattern.tokens[k2];
+        let next_token = &*pattern.tokens[k2];
         let resolved;
         let next_token = if next_token.match_ref.is_some() {
             let Some(r) = resolve_references(next_token, tokens, first_matched, synth) else {
