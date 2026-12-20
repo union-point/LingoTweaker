@@ -446,63 +446,87 @@ fn strip_java_unicode_flags(pattern: &str) -> String {
     out
 }
 
+/// SRX needs only the overall match, never capture groups. Use a
+/// forward-only program for regular expressions, retaining the full
+/// matcher for lookaround and backreferences.
+#[derive(Debug)]
+enum SegmentRegex {
+    Regular(regex_automata::meta::Regex),
+    Fancy(FancyRegex),
+}
+
+impl SegmentRegex {
+    fn compile(pattern: &str, context: &str) -> Result<Self> {
+        use regex_automata::{meta::Regex, nfa::thompson::WhichCaptures};
+        let config = Regex::config()
+            .dfa(false)
+            .hybrid(false)
+            .onepass(false)
+            .which_captures(WhichCaptures::Implicit);
+        if let Ok(re) = Regex::builder().configure(config).build(pattern) {
+            return Ok(Self::Regular(re));
+        }
+        FancyRegex::new(pattern)
+            .map(Self::Fancy)
+            .map_err(|e| lt_core::CoreError::Parse(context.into(), format!("{pattern}: {e}")))
+    }
+
+    fn find(&self, text: &str, from: usize) -> Option<(usize, usize)> {
+        if from > text.len() {
+            return None;
+        }
+        match self {
+            Self::Regular(re) => re
+                .find(regex_automata::Input::new(text).range(from..))
+                .map(|m| (m.start(), m.end())),
+            Self::Fancy(re) => re
+                .find_from_pos(text, from)
+                .ok()
+                .flatten()
+                .map(|m| (m.start(), m.end())),
+        }
+    }
+}
+
 /// Compiled, cascaded rule set for one language.
 #[derive(Debug)]
 pub struct SrxTokenizer {
     break_rules: Vec<CompiledBreakRule>,
-    /// compiled no-break rules (before, after) guarding break rules
-    no_break_compiled: Vec<(FancyRegex, FancyRegex)>,
+    no_break_compiled: Vec<CompiledBreakRule>,
 }
 
 #[derive(Debug)]
 struct CompiledBreakRule {
-    before: FancyRegex,
-    after: FancyRegex,
-    /// indices into `no_break_compiled` that guard this break rule
-    exceptions: Vec<usize>,
+    before: std::sync::Arc<SegmentRegex>,
+    after: std::sync::Arc<SegmentRegex>,
 }
 
 impl SrxTokenizer {
     pub fn new(doc: &SrxDocument, language_code: &str) -> Result<Self> {
-        let mut pending_no_break: Vec<(String, String)> = Vec::new();
-        let mut break_rules = Vec::new();
-        for rule in doc.rules_for(language_code) {
-            if rule.is_break {
-                let exceptions: Vec<usize> = (0..pending_no_break.len()).collect();
-                let before = normalize_srx_pattern(&rule.before);
-                let after = normalize_srx_pattern(&rule.after);
-                break_rules.push(CompiledBreakRule {
-                    before: FancyRegex::new(&before).map_err(|e| {
-                        lt_core::CoreError::Parse("srx-before".into(), format!("{before}: {e}"))
-                    })?,
-                    after: FancyRegex::new(&after).map_err(|e| {
-                        lt_core::CoreError::Parse("srx-after".into(), format!("{after}: {e}"))
-                    })?,
-                    exceptions,
-                });
-            } else {
-                pending_no_break.push((rule.before.clone(), rule.after.clone()));
+        let mut pool = HashMap::new();
+        let mut compile = |pattern: &str, context: &str| -> Result<std::sync::Arc<SegmentRegex>> {
+            let pattern = normalize_srx_pattern(pattern);
+            if let Some(re) = pool.get(&pattern) {
+                return Ok(std::sync::Arc::clone(re));
             }
-        }
+            let re = std::sync::Arc::new(SegmentRegex::compile(&pattern, context)?);
+            pool.insert(pattern, re.clone());
+            Ok(re)
+        };
+        let mut break_rules = Vec::new();
         let mut no_break_compiled = Vec::new();
-        for (before, after) in pending_no_break {
-            let before = normalize_srx_pattern(&before);
-            let after = normalize_srx_pattern(&after);
-            let re_before = FancyRegex::new(&before).map_err(|e| {
-                lt_core::CoreError::Parse("srx-before".into(), format!("{before}: {e}"))
-            })?;
-            let re_after = FancyRegex::new(&after).map_err(|e| {
-                lt_core::CoreError::Parse("srx-after".into(), format!("{after}: {e}"))
-            })?;
-            no_break_compiled.push((re_before, re_after));
-        }
-        // the segment library applies `break="no"` rules as global exceptions
-        // at a break position, regardless of which cascaded group the break
-        // rule comes from (e.g. the English abbreviation rules must suppress
-        // breaks from the GeneralImportant group)
-        let all_exceptions: Vec<usize> = (0..no_break_compiled.len()).collect();
-        for rule in &mut break_rules {
-            rule.exceptions = all_exceptions.clone();
+        for rule in doc.rules_for(language_code) {
+            let pair = CompiledBreakRule {
+                before: compile(&rule.before, "srx-before")?,
+                after: compile(&rule.after, "srx-after")?,
+            };
+            // The segment library applies every no-break rule across
+            // cascaded groups, regardless of where it was declared.
+            if rule.is_break {
+                break_rules.push(pair);
+            } else {
+                no_break_compiled.push(pair);
+            }
         }
         Ok(Self {
             break_rules,
@@ -517,15 +541,15 @@ impl SrxTokenizer {
         let no_break_ends: Vec<std::collections::HashSet<usize>> = self
             .no_break_compiled
             .iter()
-            .map(|(before, _)| {
+            .map(|rule| {
                 // lookbehind semantics: a `beforebreak` may match at *any*
                 // start ending at the break position, including overlapping
                 // matches (`find_iter` would skip "O.P." after "C.O.P.")
                 let mut ends = std::collections::HashSet::new();
                 let mut from = 0usize;
-                while let Ok(Some(m)) = before.find_from_pos(text, from) {
-                    ends.insert(m.end());
-                    from = m.start() + 1;
+                while let Some((begin, end)) = rule.before.find(text, from) {
+                    ends.insert(end);
+                    from = begin + 1;
                 }
                 ends
             })
@@ -562,7 +586,7 @@ impl SrxTokenizer {
                     let mut accept = break_pos > start;
                     if accept
                         && break_pos < text.len()
-                        && self.is_exception(i, break_pos, text, &no_break_ends)
+                        && self.is_exception(break_pos, text, &no_break_ends)
                     {
                         accept = false;
                     }
@@ -598,25 +622,20 @@ impl SrxTokenizer {
 
     fn is_exception(
         &self,
-        break_rule_idx: usize,
         pos: usize,
         text: &str,
         no_break_ends: &[std::collections::HashSet<usize>],
     ) -> bool {
-        for &idx in &self.break_rules[break_rule_idx].exceptions {
-            let ends = &no_break_ends[idx];
-            let (_, after) = &self.no_break_compiled[idx];
-            if ends.contains(&pos)
-                && after
-                    .find_from_pos(text, pos)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| m.start() == pos)
-            {
-                return true;
-            }
-        }
-        false
+        self.no_break_compiled
+            .iter()
+            .zip(no_break_ends)
+            .any(|(rule, ends)| {
+                ends.contains(&pos)
+                    && rule
+                        .after
+                        .find(text, pos)
+                        .is_some_and(|(start, _)| start == pos)
+            })
     }
 }
 
@@ -635,20 +654,18 @@ fn is_blank_without_linebreak(segment: &str) -> bool {
 fn advance(rule: &CompiledBreakRule, text: &str, cursor: &mut Cursor) {
     let mut search_from = cursor.search_from;
     loop {
-        let Ok(Some(m)) = rule.before.find_from_pos(text, search_from) else {
+        let Some((begin, end)) = rule.before.find(text, search_from) else {
             cursor.break_pos = None;
             return;
         };
-        let next_from = std::cmp::max(m.end(), m.start() + 1);
+        let next_from = std::cmp::max(end, begin + 1);
         let after_here = rule
             .after
-            .find_from_pos(text, m.end())
-            .ok()
-            .flatten()
-            .is_some_and(|am| am.start() == m.end());
+            .find(text, end)
+            .is_some_and(|(start, _)| start == end);
         if after_here {
             cursor.search_from = next_from;
-            cursor.break_pos = Some(m.end());
+            cursor.break_pos = Some(end);
             return;
         }
         search_from = next_from;
