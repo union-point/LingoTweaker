@@ -6,7 +6,9 @@
 //! `_spell_number_` returns the numeral unchanged; the Roman numberer reads the
 //! shared `core/Roman.sor`.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use lt_core::{AnalyzedToken, CoreError, Result};
 
@@ -17,6 +19,7 @@ use crate::{DictionaryInfo, SynthDictionary};
 pub struct RussianSynthesizer {
     dict: SynthDictionary,
     possible_tags: Vec<String>,
+    tag_patterns: Mutex<HashMap<String, Arc<[usize]>>>,
     manual: Option<ManualSynthesizer>,
     removed: Option<ManualSynthesizer>,
     do_not_synthesize: Option<ManualSynthesizer>,
@@ -56,6 +59,7 @@ impl RussianSynthesizer {
         Ok(Self {
             dict,
             possible_tags,
+            tag_patterns: Mutex::default(),
             manual,
             removed,
             do_not_synthesize,
@@ -99,6 +103,37 @@ impl RussianSynthesizer {
         }
     }
 
+    // XML agreement rules reuse the same POS expressions across lemmas.
+    // Store only dictionary tag indices, in lookup order. Regex compilation
+    // and matching are independent of sentence text and occur outside locks.
+    fn matching_tags(&self, pattern: &str) -> Arc<[usize]> {
+        if let Some(hit) = self
+            .tag_patterns
+            .lock()
+            .ok()
+            .and_then(|c| c.get(pattern).cloned())
+        {
+            return hit;
+        }
+        let Ok(re) = fancy_regex::Regex::new(&format!("^(?:{pattern})$")) else {
+            return Arc::default();
+        };
+        let indices: Arc<[usize]> = self
+            .possible_tags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| re.is_match(t).unwrap_or(false).then_some(i))
+            .collect();
+        if pattern.len() <= 128 && indices.len() <= 128 {
+            if let Ok(mut cache) = self.tag_patterns.lock() {
+                if cache.len() < 64 {
+                    cache.insert(pattern.to_owned(), Arc::clone(&indices));
+                }
+            }
+        }
+        indices
+    }
+
     /// `BaseSynthesizer.synthesize(AnalyzedToken, String, boolean)`.
     pub fn synthesize(
         &self,
@@ -119,20 +154,15 @@ impl RussianSynthesizer {
                 return vec![spelled];
             }
         }
-        let lemma = token.stem.clone().unwrap_or_else(|| token.token.clone());
+        let lemma = token.stem.as_deref().unwrap_or(&token.token);
         if pos_tag_regexp {
-            let Ok(re) = fancy_regex::Regex::new(&format!("^(?:{pos_tag})$")) else {
-                return Vec::new();
-            };
             let mut results = Vec::new();
-            for tag in &self.possible_tags {
-                if re.is_match(tag).unwrap_or(false) {
-                    results.extend(self.lookup(&lemma, tag));
-                }
+            for &index in self.matching_tags(pos_tag).iter() {
+                results.extend(self.lookup(lemma, &self.possible_tags[index]));
             }
             return results;
         }
-        self.lookup(&lemma, pos_tag)
+        self.lookup(lemma, pos_tag)
     }
 
     /// `BaseSynthesizer.synthesize(AnalyzedToken, String)`.
