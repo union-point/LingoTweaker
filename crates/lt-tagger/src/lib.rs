@@ -122,6 +122,7 @@ pub use tamil::TamilTagger;
 pub use ukrainian::UkrainianTagger;
 pub use ukrainian_synth::UkrainianSynthesizer;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -764,7 +765,7 @@ impl Dictionary {
         if word.contains(self.separator as char) {
             return Vec::new();
         }
-        let Some(word_bytes) = self.charset.encode(word) else {
+        let Some(word_bytes) = self.charset.encode_cow(word) else {
             return Vec::new();
         };
         let Some(node) = self.automaton.walk(self.automaton.root_node(), &word_bytes) else {
@@ -797,6 +798,18 @@ impl Dictionary {
             }
         }
         out
+    }
+}
+
+/// Join the trimmed path and suffix before decoding. Either slice can
+/// end or start in the middle of a UTF-8 character.
+fn stem_bytes<'a>(path: &'a [u8], suffix: &'a [u8]) -> Cow<'a, [u8]> {
+    if suffix.is_empty() {
+        Cow::Borrowed(path)
+    } else if path.is_empty() {
+        Cow::Borrowed(suffix)
+    } else {
+        Cow::Owned([path, suffix].concat())
     }
 }
 
@@ -833,10 +846,12 @@ fn decode_annotation(
     if trim_prefix + trim_suffix > surface_bytes.len() {
         return;
     }
-    let mut stem_bytes = surface_bytes[trim_prefix..surface_bytes.len() - trim_suffix].to_vec();
-    stem_bytes.extend_from_slice(&ann[header..tag_sep]);
+    let stem = stem_bytes(
+        &surface_bytes[trim_prefix..surface_bytes.len() - trim_suffix],
+        &ann[header..tag_sep],
+    );
     out.push((
-        charset.decode(&stem_bytes).into_owned(),
+        charset.decode(&stem).into_owned(),
         charset.decode(&ann[tag_sep + 1..]).into_owned(),
     ));
 }
@@ -881,7 +896,7 @@ impl SynthDictionary {
         if key.contains(self.separator as char) {
             return Vec::new();
         }
-        let Some(key_bytes) = self.charset.encode(key) else {
+        let Some(key_bytes) = self.charset.encode_cow(key) else {
             return Vec::new();
         };
         let Some(node) = self.automaton.walk(self.automaton.root_node(), &key_bytes) else {
@@ -907,17 +922,15 @@ impl SynthDictionary {
                 if trim_prefix + trim_suffix > key_bytes.len() {
                     return;
                 }
-                // byte concatenation first (`TrimSuffixEncoder.decode` /
-                // `TrimPrefixAndSuffixEncoder.decode`), decode after
-                let mut stem_bytes = key_bytes[trim_prefix..key_bytes.len() - trim_suffix].to_vec();
-                stem_bytes.extend_from_slice(&ann[header..]);
+                let stem = stem_bytes(
+                    &key_bytes[trim_prefix..key_bytes.len() - trim_suffix],
+                    &ann[header..],
+                );
                 // The old morfologik `tab2morph` build (Galician) appends the
                 // field separator as an entry terminator; morfologik's
                 // `DictionaryLookup` never exposes it.
-                if stem_bytes.last() == Some(&separator) {
-                    stem_bytes.pop();
-                }
-                out.push(charset.decode(&stem_bytes).into_owned());
+                let form = stem.strip_suffix(&[separator]).unwrap_or(&stem);
+                out.push(charset.decode(form).into_owned());
             });
         out
     }
@@ -1003,6 +1016,15 @@ mod tests {
         }
         let info = DictionaryInfo::load(&dir.join("english.info")).unwrap();
         Some(Dictionary::load(&dir.join("english.dict"), &info).unwrap())
+    }
+
+    #[test]
+    fn stems_borrow_whole_slices_and_join_split_utf8() {
+        assert!(matches!(stem_bytes(b"walk", b""), Cow::Borrowed(b"walk")));
+        assert!(matches!(stem_bytes(b"", b"walk"), Cow::Borrowed(b"walk")));
+        let bytes = "ä".as_bytes();
+        let stem = stem_bytes(&bytes[..1], &bytes[1..]);
+        assert_eq!(Charset::Utf8.decode(&stem), "ä");
     }
 
     #[test]

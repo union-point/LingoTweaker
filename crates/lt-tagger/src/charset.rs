@@ -451,8 +451,14 @@ impl Charset {
     /// "the dictionary cannot contain this word" and returns no hits, so the
     /// caller must do the same.
     pub fn encode(self, text: &str) -> Option<Vec<u8>> {
+        self.encode_cow(text).map(Cow::into_owned)
+    }
+
+    /// Like [`Self::encode`], borrowing the input bytes for UTF-8 and
+    /// returning an owned buffer for single-byte charsets.
+    pub fn encode_cow(self, text: &str) -> Option<Cow<'_, [u8]>> {
         match self {
-            Charset::Utf8 => Some(text.as_bytes().to_vec()),
+            Charset::Utf8 => Some(Cow::Borrowed(text.as_bytes())),
             Charset::Koi8R => {
                 let mut out = Vec::with_capacity(text.len());
                 for c in text.chars() {
@@ -464,7 +470,7 @@ impl Charset {
                         return None;
                     }
                 }
-                Some(out)
+                Some(Cow::Owned(out))
             }
             Charset::Iso885915 | Charset::Iso88591 | Charset::Iso88592 | Charset::Iso88597 => {
                 let overrides = self.overrides();
@@ -486,7 +492,7 @@ impl Charset {
                         return None;
                     }
                 }
-                Some(out)
+                Some(Cow::Owned(out))
             }
         }
     }
@@ -497,11 +503,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn utf8_lookup_borrows_while_encode_returns_owned_bytes() {
+        let text = "café";
+        let bytes: Vec<u8> = Charset::Utf8.encode(text).unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        assert!(matches!(
+            Charset::Utf8.encode_cow(text),
+            Some(Cow::Borrowed(b)) if b == text.as_bytes()
+        ));
+    }
+
+    #[test]
     fn latin2_round_trips_slovenian() {
         let cs = Charset::Iso88592;
         let text = "čšžČŠŽ";
         let bytes = cs.encode(text).unwrap();
         assert_eq!(bytes, vec![0xE8, 0xB9, 0xBE, 0xC8, 0xA9, 0xAE]);
+        assert!(matches!(cs.encode_cow(text), Some(Cow::Owned(b)) if b == bytes));
         assert_eq!(cs.decode(&bytes), text);
     }
 

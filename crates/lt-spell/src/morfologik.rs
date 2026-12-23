@@ -11,6 +11,7 @@
 //! by `distance * 26 + 25 - frequency` (stable). LT's wrapper then applies
 //! the case-pattern adjustment of `MorfologikSpeller.getSuggestions`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -223,22 +224,26 @@ fn parse_equivalent_chars(value: &str) -> Result<Vec<(char, Vec<char>)>> {
 
 /// `DictionaryLookup.applyReplacements`: ordered string replacements.
 pub fn apply_replacements(word: &str, replacements: &[(String, String)]) -> String {
-    if replacements.is_empty() {
-        return word.to_string();
-    }
-    let mut s = word.to_string();
+    apply_replacements_cow(Cow::Borrowed(word), replacements).into_owned()
+}
+
+// Borrow lookup inputs until the first match and reuse owned candidate buffers.
+fn apply_replacements_cow<'a>(
+    mut word: Cow<'a, str>,
+    replacements: &[(String, String)],
+) -> Cow<'a, str> {
     for (key, value) in replacements {
         if key.is_empty() {
             continue;
         }
         let mut search_from = 0;
-        while let Some(idx) = s[search_from..].find(key.as_str()) {
+        while let Some(idx) = word[search_from..].find(key.as_str()) {
             let idx = search_from + idx;
-            s.replace_range(idx..idx + key.len(), value);
+            word.to_mut().replace_range(idx..idx + key.len(), value);
             search_from = idx + value.len();
         }
     }
-    s
+    word
 }
 
 /// morfologik `Speller.CandidateData`: word plus the original edit distance
@@ -676,7 +681,7 @@ impl Speller {
     /// store `word` + separator + annotation sequences, so a word part is
     /// accepted when a non-empty separator arc follows it).
     pub fn is_in_dictionary(&self, word: &str) -> bool {
-        let Some(word_bytes) = self.meta.charset.encode(word) else {
+        let Some(word_bytes) = self.meta.charset.encode_cow(word) else {
             return false;
         };
         let (kind, node) = self.source.match_sequence(&word_bytes);
@@ -702,7 +707,7 @@ impl Speller {
         if !self.meta.frequency_included {
             return 0;
         }
-        let Some(word_bytes) = self.meta.charset.encode(word) else {
+        let Some(word_bytes) = self.meta.charset.encode_cow(word) else {
             return 0;
         };
         let (kind, node) = self.source.match_sequence(&word_bytes);
@@ -730,7 +735,8 @@ impl Speller {
     /// morfologik `Speller.isMisspelled`.
     #[allow(clippy::nonminimal_bool)]
     pub fn is_misspelled_speller(&self, word: &str) -> bool {
-        let word_to_check = apply_replacements(word, &self.meta.input_conversion);
+        let word_to_check =
+            apply_replacements_cow(Cow::Borrowed(word), &self.meta.input_conversion);
         let is_alphabetic = word_to_check.chars().count() != 1
             || word_to_check
                 .chars()
@@ -794,14 +800,14 @@ impl Speller {
         even_if_word_in_dictionary: bool,
         budget: &mut SearchBudget,
     ) -> Vec<CandidateData> {
-        let word = apply_replacements(word, &self.meta.input_conversion);
+        let word = apply_replacements_cow(Cow::Borrowed(word), &self.meta.input_conversion);
         let mut candidates: Vec<CandidateData> = Vec::new();
         if !budget.exhausted()
             && !word.is_empty()
             && word.chars().count() < MAX_WORD_LENGTH
             && (!self.is_in_dictionary(&word) || even_if_word_in_dictionary)
         {
-            let mut words_to_check: Vec<String> = Vec::new();
+            let mut words_to_check: Vec<Cow<'_, str>> = Vec::new();
             if !self.replacements_the_rest.is_empty() && word.chars().count() > 1 {
                 for word_checked in self.get_all_replacements(&word, 0, 0, budget.variants) {
                     if budget.exhausted() {
@@ -826,10 +832,10 @@ impl Speller {
                             }
                         }
                     }
-                    words_to_check.push(word_checked);
+                    words_to_check.push(Cow::Owned(word_checked));
                 }
             } else {
-                words_to_check.push(word.clone());
+                words_to_check.push(Cow::Borrowed(&word));
             }
 
             let mut i = 1;
@@ -875,7 +881,9 @@ impl Speller {
         let mut seen: HashSet<String> = HashSet::new();
         let mut result = Vec::with_capacity(candidates.len());
         for cd in candidates {
-            let replaced = apply_replacements(&cd.word, &self.meta.output_conversion);
+            let replaced =
+                apply_replacements_cow(Cow::Owned(cd.word), &self.meta.output_conversion)
+                    .into_owned();
             if seen.insert(replaced.clone()) && replaced != word {
                 result.push(CandidateData {
                     word: replaced,
@@ -901,7 +909,8 @@ impl Speller {
     /// morfologik `Speller.replaceRunOnWordCandidates`.
     pub fn replace_run_on_word_candidates(&self, original: &str) -> Vec<CandidateData> {
         let mut candidates = Vec::new();
-        let word_to_check = apply_replacements(original, &self.meta.input_conversion);
+        let word_to_check =
+            apply_replacements_cow(Cow::Borrowed(original), &self.meta.input_conversion);
         if !self.is_in_dictionary(&word_to_check) && self.meta.support_run_on_words {
             let chars: Vec<char> = word_to_check.chars().collect();
             for i in 1..chars.len() {
@@ -924,8 +933,9 @@ impl Speller {
     }
 
     fn add_replacement(&self, candidates: &mut Vec<CandidateData>, replacement: String) {
-        let replacement = apply_replacements(&replacement, &self.meta.output_conversion);
-        candidates.push(self.candidate(replacement, 1));
+        let replacement =
+            apply_replacements_cow(Cow::Owned(replacement), &self.meta.output_conversion);
+        candidates.push(self.candidate(replacement.into_owned(), 1));
     }
 
     /// morfologik `Speller.getAllReplacements`.
@@ -1700,6 +1710,19 @@ mod tests {
     use lt_tagger::DictionaryInfo;
 
     use std::path::Path;
+
+    #[test]
+    fn replacements_borrow_unchanged_input_and_apply_in_order() {
+        let pairs = [("ß".into(), "ss".into()), ("ss".into(), "s".into())];
+        for rules in [&[][..], &pairs[..]] {
+            let word = apply_replacements_cow(Cow::Borrowed("café"), rules);
+            assert!(matches!(word, Cow::Borrowed("café")));
+        }
+        let result: String = apply_replacements("Straße", &pairs);
+        assert_eq!(result, "Strase");
+        let candidate = apply_replacements_cow(Cow::Owned("Straße".into()), &pairs);
+        assert_eq!(candidate, result);
+    }
 
     #[test]
     fn bounded_search_stops_during_traversal() {
