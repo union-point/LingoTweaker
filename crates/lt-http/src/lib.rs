@@ -992,8 +992,8 @@ impl DetectParams {
     }
 }
 
-/// LT `ContextTools.getContext`: a ±`CONTEXT_SIZE` character (UTF-16) window
-/// around the match, `...` markers at clipped edges, newlines replaced by
+/// LT `ContextTools.getContext`: a ±`CONTEXT_SIZE` UTF-16 code unit window
+/// around the match, `...` on each side that reaches the limit, newlines replaced by
 /// spaces, and the match position marked (here: reported as `offset`).
 fn context_window(text: &str, utf16_from: usize, utf16_to: usize) -> (String, usize, usize) {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -1014,9 +1014,10 @@ fn context_window(text: &str, utf16_from: usize, utf16_to: usize) -> (String, us
         .iter()
         .map(|&u| if u == b'\n' as u16 { b' ' as u16 } else { u })
         .collect();
-    let context: String = String::from_utf16_lossy(&context_units);
+    let mut context = String::from_utf16_lossy(&context_units);
+    context.insert_str(0, prefix);
+    context.push_str(postfix);
     let offset = prefix.len() + (utf16_from - start as usize);
-    let _ = (postfix, &mut end, &mut start);
     (context, offset, utf16_to - utf16_from)
 }
 
@@ -1486,22 +1487,39 @@ mod tests {
         assert!(values.contains(&"1st"), "suggestions: {values:?}");
     }
 
+    #[test]
+    fn v2_context_window_marks_full_sides_and_keeps_the_match_aligned() {
+        let side = "a".repeat(40);
+        for (before, after, expected, offset) in [
+            (0, 0, "1nd".to_owned(), 0),
+            (41, 0, format!("...{side}1nd"), 43),
+            (0, 41, format!("1nd{side}..."), 0),
+            (41, 41, format!("...{side}1nd{side}..."), 43),
+            // Java ContextTools also adds markers at exactly the window size.
+            (40, 40, format!("...{side}1nd{side}..."), 43),
+        ] {
+            let text = format!("{}1nd{}", "a".repeat(before), "a".repeat(after));
+            assert_eq!(
+                context_window(&text, before, before + 3),
+                (expected, offset, 3)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn check_utf16_offsets() {
         let s = state();
         if !has_engines(&s) {
             return;
         }
-        // "é" is 2 UTF-8 bytes but 1 UTF-16 unit; the error offset must be
-        // reported in UTF-16 units
+        // Each emoji is two UTF-16 units. Only the last 12 fit alongside
+        // the 16 units of "ééé This was my " in the left context.
         let router = router(s);
-        let (status, value) = send(
-            router,
-            "POST",
-            "/v2/check",
-            "text=%C3%A9%C3%A9%C3%A9+This+was+my+1nd+try.&language=en-US&level=picky",
-        )
-        .await;
+        let body = format!(
+            "text={}ééé%0AThis+was+my+1nd+try.&language=en-US&level=picky",
+            "😀".repeat(15)
+        );
+        let (status, value) = send(router, "POST", "/v2/check", &body).await;
         assert_eq!(status, StatusCode::OK);
         let ordinal = value["matches"]
             .as_array()
@@ -1509,7 +1527,15 @@ mod tests {
             .iter()
             .find(|m| m["rule"]["id"] == "ORDINAL_NUMBER_SUFFIX")
             .expect("rule fires");
-        assert_eq!(ordinal["offset"], 16);
+        assert_eq!(ordinal["offset"], 46);
+        assert_eq!(
+            ordinal["context"],
+            json!({
+                "text": format!("...{}ééé This was my 1nd try.", "😀".repeat(12)),
+                "offset": 43,
+                "length": 3,
+            })
+        );
     }
 
     #[tokio::test]
