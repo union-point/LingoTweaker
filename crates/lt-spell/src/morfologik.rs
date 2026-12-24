@@ -578,11 +578,43 @@ impl DictSource {
 }
 
 /// Replacement pattern with optional start/end anchor (`Speller.Pattern`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Pattern {
     chars: Vec<char>,
     start_anchor: bool,
     end_anchor: bool,
+}
+
+impl Pattern {
+    fn parse(key: &str) -> Self {
+        let start_anchor = key.starts_with('^');
+        let end_anchor = key.ends_with('$');
+        let start = usize::from(start_anchor);
+        let end = key.len() - usize::from(end_anchor);
+        Self {
+            chars: key[start..end].chars().collect(),
+            start_anchor,
+            end_anchor,
+        }
+    }
+
+    fn find_in(&self, word: &[char], from: usize) -> Option<usize> {
+        // getAllReplacements gives the start anchor precedence over the end anchor.
+        if self.start_anchor {
+            (from == 0 && word.starts_with(&self.chars)).then_some(0)
+        } else if self.end_anchor {
+            let start = word.len().checked_sub(self.chars.len())?;
+            (start >= from && word.ends_with(&self.chars)).then_some(start)
+        } else {
+            index_of_chars(word, &self.chars, from)
+        }
+    }
+}
+
+/// Replacements expanded before traversal, in dictionary order.
+struct Replacement {
+    pattern: Pattern,
+    targets: Vec<Vec<char>>,
 }
 
 /// One loaded speller dictionary plus morfologik's lookup/suggestion API.
@@ -591,9 +623,8 @@ pub struct Speller {
     meta: SpellerMetadata,
     edit_distance: i32,
     replacements_any_to_one: HashMap<char, Vec<Pattern>>,
-    replacements_any_to_two: HashMap<String, Vec<Pattern>>,
-    /// Keys keep their `^`/`$` anchors (`replacementsTheRest`).
-    replacements_the_rest: Vec<(String, Vec<String>)>,
+    replacements_any_to_two: HashMap<(char, char), Vec<Pattern>>,
+    replacements_the_rest: Vec<Replacement>,
 }
 
 impl Speller {
@@ -631,34 +662,26 @@ impl Speller {
 
     fn new(source: std::sync::Arc<DictSource>, meta: SpellerMetadata, edit_distance: i32) -> Self {
         let mut any_to_one: HashMap<char, Vec<Pattern>> = HashMap::new();
-        let mut any_to_two: HashMap<String, Vec<Pattern>> = HashMap::new();
-        let mut the_rest: Vec<(String, Vec<String>)> = Vec::new();
+        let mut any_to_two: HashMap<(char, char), Vec<Pattern>> = HashMap::new();
+        let mut the_rest: Vec<Replacement> = Vec::new();
         for (raw_key, values) in &meta.replacement_pairs {
-            let start_anchor = raw_key.starts_with('^');
-            let end_anchor = raw_key.ends_with('$');
-            let stripped = strip_anchors(raw_key);
-            for s in values {
-                let chars: Vec<char> = stripped.chars().collect();
-                match s.chars().count() {
-                    1 => {
-                        let target = s.chars().next().unwrap();
-                        any_to_one.entry(target).or_default().push(Pattern {
-                            chars: chars.clone(),
-                            start_anchor,
-                            end_anchor,
-                        });
+            let pattern = Pattern::parse(raw_key);
+            let mut targets = Vec::new();
+            for value in values {
+                let mut chars = value.chars();
+                match (chars.next(), chars.next(), chars.next()) {
+                    (Some(a), None, _) => any_to_one.entry(a).or_default().push(pattern.clone()),
+                    (Some(a), Some(b), None) => {
+                        any_to_two.entry((a, b)).or_default().push(pattern.clone());
                     }
-                    2 => {
-                        any_to_two.entry(s.clone()).or_default().push(Pattern {
-                            chars: chars.clone(),
-                            start_anchor,
-                            end_anchor,
-                        });
-                    }
-                    _ => match the_rest.iter_mut().find(|(k, _)| k == raw_key) {
-                        Some((_, list)) => list.push(s.clone()),
-                        None => the_rest.push((raw_key.clone(), vec![s.clone()])),
-                    },
+                    _ => targets.push(value.chars().collect()),
+                }
+            }
+            if !targets.is_empty() {
+                if let Some(entry) = the_rest.iter_mut().find(|r| r.pattern == pattern) {
+                    entry.targets.extend(targets);
+                } else {
+                    the_rest.push(Replacement { pattern, targets });
                 }
             }
         }
@@ -809,7 +832,7 @@ impl Speller {
         {
             let mut words_to_check: Vec<Cow<'_, str>> = Vec::new();
             if !self.replacements_the_rest.is_empty() && word.chars().count() > 1 {
-                for word_checked in self.get_all_replacements(&word, 0, 0, budget.variants) {
+                for word_checked in self.get_all_replacements(&word, budget.variants) {
                     if budget.exhausted() {
                         break;
                     }
@@ -939,126 +962,71 @@ impl Speller {
     }
 
     /// morfologik `Speller.getAllReplacements`.
-    fn get_all_replacements(
-        &self,
-        s: &str,
-        from_index: usize,
-        level: i32,
-        limit: usize,
-    ) -> Vec<String> {
-        if limit == 0 {
-            return Vec::new();
-        }
+    fn get_all_replacements(&self, word: &str, limit: usize) -> Vec<String> {
         let mut replaced = Vec::new();
-        if level > MAX_RECURSION_LEVEL {
-            replaced.push(s.to_string());
-            return replaced;
-        }
-        let sb: Vec<char> = s.chars().collect();
-        let mut index = MAX_WORD_LENGTH;
-        let mut key: Option<&(String, Vec<String>)> = None;
-        let mut key_length = 0usize;
-        let mut found = false;
-        let mut stripped_key_for_selected = String::new();
-        for entry in &self.replacements_the_rest {
-            let aux_key = &entry.0;
-            let start_anchor = aux_key.starts_with('^');
-            let end_anchor = aux_key.ends_with('$');
-            let stripped = strip_anchors(aux_key);
-            let stripped_chars: Vec<char> = stripped.chars().collect();
-            let aux_index: i64 = if start_anchor && from_index > 0 {
-                continue;
-            } else if start_anchor {
-                if starts_with_chars(&sb, &stripped_chars) {
-                    0
-                } else {
-                    -1
-                }
-            } else if end_anchor {
-                let expected = sb.len() as i64 - stripped_chars.len() as i64;
-                if expected >= from_index as i64
-                    && index_of_chars(&sb, &stripped_chars, expected as usize)
-                        == Some(expected as usize)
-                {
-                    expected
-                } else {
-                    -1
-                }
-            } else {
-                match index_of_chars(&sb, &aux_key.chars().collect::<Vec<_>>(), from_index) {
-                    Some(i) => i as i64,
-                    None => -1,
-                }
-            };
-            if aux_index > -1
-                && (aux_index < index as i64
-                    || (aux_index == index as i64 && stripped_chars.len() >= key_length))
-            {
-                index = aux_index as usize;
-                key = Some(entry);
-                key_length = stripped_chars.len();
-                stripped_key_for_selected = stripped;
-            }
-        }
-        if index < MAX_WORD_LENGTH {
-            let entry = key.unwrap();
-            let selected_chars: Vec<char> = stripped_key_for_selected.chars().collect();
-            for rep in &entry.1 {
-                if !found {
-                    replaced.extend(self.get_all_replacements(
-                        s,
-                        index + selected_chars.len(),
-                        level + 1,
-                        limit - replaced.len(),
-                    ));
-                    found = true;
-                }
-                if replaced.len() == limit {
-                    break;
-                }
-                let rep_chars: Vec<char> = rep.chars().collect();
-                // avoid unnecessary replacements
-                let rep_from = (from_index + 1).saturating_sub(rep_chars.len());
-                let ind = index_of_chars(&sb, &rep_chars, rep_from);
-                // Morfologik `Speller.getAllReplacements` (bytecode): the
-                // `ind > -1` guard comes first, then
-                // `ind == index || ind == index - rep.length() + 1` in Java
-                // `int` arithmetic. A negative target can therefore never
-                // match; compute it signed so it is representable (an
-                // unsigned subtraction would overflow in debug and wrap in
-                // release).
-                if rep_chars.len() > selected_chars.len() && ind.is_some() {
-                    let target = index as i64 - rep_chars.len() as i64 + 1;
-                    if ind == Some(index) || ind.map(|i| i as i64) == Some(target) {
-                        continue;
-                    }
-                }
-                let mut new_sb: Vec<char> = sb[..index].to_vec();
-                new_sb.extend(&rep_chars);
-                new_sb.extend(&sb[index + selected_chars.len()..]);
-                replaced.extend(self.get_all_replacements(
-                    &new_sb.iter().collect::<String>(),
-                    index + rep_chars.len(),
-                    level + 1,
-                    limit - replaced.len(),
-                ));
-            }
-        }
-        if !found {
-            replaced.push(sb.iter().collect());
+        if limit > 0 {
+            let chars: Vec<_> = word.chars().collect();
+            self.collect_replacements(&chars, 0, 0, limit, &mut replaced);
         }
         replaced
     }
-}
 
-fn strip_anchors(key: &str) -> String {
-    let start = usize::from(key.starts_with('^'));
-    let end = key.len() - usize::from(key.ends_with('$') && key.len() > start);
-    key[start..end].to_string()
-}
+    fn collect_replacements(
+        &self,
+        word: &[char],
+        from_index: usize,
+        level: i32,
+        limit: usize,
+        replaced: &mut Vec<String>,
+    ) {
+        if level > MAX_RECURSION_LEVEL {
+            replaced.push(word.iter().collect());
+            return;
+        }
+        // Earliest match wins, then longest pattern, then last in dictionary order.
+        let mut index = MAX_WORD_LENGTH;
+        let mut key_length = 0;
+        let mut selected = None;
+        for entry in &self.replacements_the_rest {
+            let Some(pos) = entry.pattern.find_in(word, from_index) else {
+                continue;
+            };
+            let len = entry.pattern.chars.len();
+            if pos < index || (pos == index && len >= key_length) {
+                index = pos;
+                key_length = len;
+                selected = Some(entry);
+            }
+        }
+        let Some(entry) = selected.filter(|_| index < MAX_WORD_LENGTH) else {
+            replaced.push(word.iter().collect());
+            return;
+        };
 
-fn starts_with_chars(haystack: &[char], needle: &[char]) -> bool {
-    haystack.len() >= needle.len() && &haystack[..needle.len()] == needle
+        // Visit the unchanged branch first, then reuse one buffer for sibling variants.
+        self.collect_replacements(word, index + key_length, level + 1, limit, replaced);
+        let mut variant = Vec::new();
+        for rep in &entry.targets {
+            if replaced.len() == limit {
+                break;
+            }
+            if rep.len() > key_length {
+                let rep_from = (from_index + 1).saturating_sub(rep.len());
+                if let Some(pos) = index_of_chars(word, rep, rep_from) {
+                    // A negative index - rep.length() + 1 cannot match in Java.
+                    if pos == index || Some(pos) == (index + 1).checked_sub(rep.len()) {
+                        continue;
+                    }
+                }
+            }
+            variant.clear();
+            variant.reserve(word.len() - key_length + rep.len());
+            variant.extend_from_slice(&word[..index]);
+            variant.extend_from_slice(rep);
+            variant.extend_from_slice(&word[index + key_length..]);
+            self.collect_replacements(&variant, index + rep.len(), level + 1, limit, replaced);
+        }
+    }
 }
 
 fn index_of_chars(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
@@ -1187,26 +1155,23 @@ impl Search<'_, '_> {
         word_index: i32,
         cand_index: i32,
         min_lookback_word_index: i32,
-        last_any_to_one_source: Option<&str>,
+        last_any_to_one_source: Option<(char, char)>,
         last_any_to_one_target: char,
     ) -> i32 {
         if cand_index > 0 && word_index > 0 {
-            let mut key_buf = [0u8; 8];
-            let a = self.candidate[(cand_index - 1) as usize];
-            let b = self.candidate[cand_index as usize];
-            let a_len = a.encode_utf8(&mut key_buf).len();
-            let b_len = b.encode_utf8(&mut key_buf[a_len..]).len();
-            let two_char = std::str::from_utf8(&key_buf[..a_len + b_len]).unwrap_or("");
-            if let Some(patterns) = self.speller.replacements_any_to_two.get(two_char) {
+            let pair = (
+                self.candidate[(cand_index - 1) as usize],
+                self.candidate[cand_index as usize],
+            );
+            if let Some(patterns) = self.speller.replacements_any_to_two.get(&pair) {
                 for p in patterns {
                     if p.start_anchor && word_index - 1 != 0 {
                         continue;
                     }
                     if p.chars.len() == 2
                         && word_index < self.word_len
-                        && self.candidate[(cand_index - 1) as usize]
-                            == self.word[(word_index - 1) as usize]
-                        && self.candidate[cand_index as usize] == self.word[word_index as usize]
+                        && pair.0 == self.word[(word_index - 1) as usize]
+                        && pair.1 == self.word[word_index as usize]
                     {
                         return 0;
                     }
@@ -1222,10 +1187,9 @@ impl Search<'_, '_> {
                             continue;
                         }
                         if word_index - 1 < min_lookback_word_index
-                            && last_any_to_one_source.is_some()
                             && p.chars.len() == 1
                             && p.chars[0] == last_any_to_one_target
-                            && last_any_to_one_source == Some(two_char)
+                            && last_any_to_one_source == Some(pair)
                         {
                             continue;
                         }
@@ -1246,7 +1210,7 @@ impl Search<'_, '_> {
         word_index: i32,
         cand_index: i32,
         min_lookback_word_index: i32,
-        last_any_to_one_source: Option<&str>,
+        last_any_to_one_source: Option<(char, char)>,
         last_any_to_one_target: char,
     ) {
         let mut arc = self.speller.source.first_arc(node);
@@ -1324,10 +1288,13 @@ impl Search<'_, '_> {
                         }
                     }
                     if self.is_arc_not_terminal(arc, cand_index) {
-                        let new_source: String = self.word
-                            [word_index as usize..(word_index + length_replacement) as usize]
-                            .iter()
-                            .collect();
+                        // Only a two-character source can undo an any-to-two replacement.
+                        let new_source = (length_replacement == 2).then(|| {
+                            (
+                                self.word[word_index as usize],
+                                self.word[word_index as usize + 1],
+                            )
+                        });
                         let target = self.candidate[cand_index as usize];
                         self.find_repl(
                             depth,
@@ -1336,7 +1303,7 @@ impl Search<'_, '_> {
                             word_index + length_replacement,
                             cand_index + 1,
                             word_index + length_replacement,
-                            Some(&new_source),
+                            new_source,
                             target,
                         );
                     }
@@ -1724,6 +1691,42 @@ mod tests {
         assert_eq!(candidate, result);
     }
 
+    fn test_speller(pairs: &str, words: &[&str]) -> Speller {
+        let info = DictionaryInfo::parse(&format!(
+            "fsa.dict.encoding=utf-8\nfsa.dict.speller.replacement-pairs={pairs}\n"
+        ))
+        .unwrap();
+        let lines: Vec<_> = words.iter().map(|s| s.as_bytes().to_vec()).collect();
+        Speller::from_lines(&lines, SpellerMetadata::from_info(&info).unwrap(), 2)
+    }
+
+    #[test]
+    fn replacement_variants_preserve_anchor_priority_and_order() {
+        let speller = test_speller("ä xyz, ^ä abc, äб one, äб two, ж$ 𐐀ёя", &[]);
+        let variants = speller.get_all_replacements("äбж", 6);
+        assert_eq!(
+            variants,
+            ["äбж", "äб𐐀ёя", "oneж", "one𐐀ёя", "twoж", "two𐐀ёя"]
+        );
+        assert_eq!(speller.get_all_replacements("äбж", 3), variants[..3]);
+        assert_eq!(
+            speller.get_all_replacements("äжä", 4),
+            ["äжä", "äжxyz", "abcжä", "abcжxyz"]
+        );
+    }
+
+    #[test]
+    fn unicode_pair_replacements_preserve_candidate_order() {
+        let speller = test_speller("ß ss, ss ß, ß 𐐀ü, 𐐀ü ß", &["fass", "fa𐐀ü", "faß", "fast"]);
+        assert!(speller.find_replacement_candidates("faß").is_empty());
+        let candidates = speller.find_similar_word_candidates("faß");
+        let ranked: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.word.as_str(), c.orig_distance))
+            .collect();
+        assert_eq!(ranked, [("fass", 0), ("fa𐐀ü", 0), ("fast", 2)]);
+    }
+
     #[test]
     fn bounded_search_stops_during_traversal() {
         let info = DictionaryInfo::parse(
@@ -1741,7 +1744,7 @@ mod tests {
         let mut capped = SearchBudget::new(1000, 2, 4);
         assert_eq!(speller.search("cas", false, &mut capped).len(), 2);
         assert!(capped.exhausted());
-        assert_eq!(speller.get_all_replacements("xxxxxx", 0, 0, 3).len(), 3);
+        assert_eq!(speller.get_all_replacements("xxxxxx", 3).len(), 3);
         assert_eq!(
             speller.search("car", true, &mut SearchBudget::new(1000, 100, 4)),
             speller.find_similar_word_candidates("car")
