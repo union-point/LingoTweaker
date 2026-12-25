@@ -20,6 +20,7 @@
 //! (LT `ServerTools.setAllowOrigin`, `--allow-origin`). The preflight
 //! handler mirrors `ApiV2.handlePreflight`.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,7 +37,7 @@ use serde_json::{json, Value};
 use lt::DataDir;
 use lt::Engine;
 use lt_core::detect::Gates;
-use lt_core::{Lang, Match, TextRange};
+use lt_core::{Lang, Match};
 
 pub mod detect;
 
@@ -732,12 +733,14 @@ async fn check_impl(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
+    let response_text = ResponseText::new(&text, utf8_offsets);
     let matches: Vec<Value> = result
         .matches
         .iter()
-        .map(|m| match_to_json(&text, &result, m, utf8_offsets))
+        .map(|m| match_to_json(&response_text, &result, m))
         .collect();
 
+    let (ranges, extended) = sentence_ranges(&response_text, &result, lang);
     let name = lang.info().name;
     let detected_json = detected_language_json(&long_code, lang, outcome.as_ref());
 
@@ -759,8 +762,8 @@ async fn check_impl(
             "detectedLanguage": detected_json,
         },
         "matches": matches,
-        "sentenceRanges": sentence_ranges(&text, &result, utf8_offsets),
-        "extendedSentenceRanges": extended_sentence_ranges(&text, &result, lang, utf8_offsets),
+        "sentenceRanges": ranges,
+        "extendedSentenceRanges": extended,
     });
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -844,82 +847,127 @@ fn detected_language_json(
     })
 }
 
-/// LT `RuleMatchesAsJsonSerializer.writeSentenceRanges` (`:230-241`): the
-/// sentence positions as `[from, to]` pairs, in this surface's offset
-/// convention — UTF-16 code units on v2, UTF-8 bytes on v3.
-fn sentence_ranges(text: &str, result: &lt_core::CheckResult, utf8_offsets: bool) -> Vec<Value> {
-    result
-        .sentences
-        .iter()
-        .map(|sentence| {
-            let (from, to) = sentence_span(text, sentence.range, utf8_offsets);
-            json!([from, to])
-        })
-        .collect()
+/// One view of the checked text shared by all ranges and contexts in a response.
+struct ResponseText<'a> {
+    text: &'a str,
+    offsets: Offsets,
 }
 
-/// LT `RuleMatchesAsJsonSerializer.writeExtendedSentenceRanges` (`:243-264`):
-/// each sentence with the languages detected for it.
-///
-/// LT only fills this in multilingual mode, where it is where the per-sentence
-/// languages come from; this build has no multilingual mode, so it is filled
-/// from the detector on the `language=auto` path — the one that has already run
-/// it — and left empty otherwise, which is what LT emits for a single-language
-/// check. Each entry costs one prediction, so the list is capped.
-fn extended_sentence_ranges(
-    text: &str,
+enum Offsets {
+    Utf8,
+    Ascii,
+    Utf16 {
+        // (byte, UTF-16 offset) at or just before each block boundary.
+        checkpoints: Vec<(usize, usize)>,
+        // Clean documents never need a context window.
+        units: OnceCell<Vec<u16>>,
+    },
+}
+
+impl<'a> ResponseText<'a> {
+    const BLOCK: usize = 128;
+
+    fn new(text: &'a str, utf8_offsets: bool) -> Self {
+        let offsets = if utf8_offsets {
+            Offsets::Utf8
+        } else if text.is_ascii() {
+            Offsets::Ascii
+        } else {
+            // Bound the prefix scanned per lookup without a table entry per
+            // byte. The first block starts at (0, 0) and needs no allocation.
+            let mut checkpoints = Vec::with_capacity(text.len() / Self::BLOCK);
+            let (mut start, mut offset) = (0, 0);
+            for mut end in (Self::BLOCK..=text.len()).step_by(Self::BLOCK) {
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                offset += text[start..end].encode_utf16().count();
+                checkpoints.push((end, offset));
+                start = end;
+            }
+            Offsets::Utf16 {
+                checkpoints,
+                units: OnceCell::new(),
+            }
+        };
+        Self { text, offsets }
+    }
+
+    fn offset(&self, byte: usize) -> usize {
+        match &self.offsets {
+            Offsets::Utf8 => byte,
+            Offsets::Ascii => byte.min(self.text.len()),
+            Offsets::Utf16 { checkpoints, .. } => {
+                let byte = byte.min(self.text.len());
+                let (start, offset) = match byte / Self::BLOCK {
+                    0 => (0, 0),
+                    block => checkpoints[block - 1],
+                };
+                offset + lt::to_utf16_offset(&self.text[start..], byte - start)
+            }
+        }
+    }
+
+    /// V2 measures both the window and the match in UTF-16 units. Unlike
+    /// v3, it adds markers even at exactly CONTEXT_SIZE units on either side.
+    fn context_window(&self, from: usize, to: usize) -> (String, usize, usize) {
+        let units = match &self.offsets {
+            Offsets::Utf8 => return context_window_utf8(self.text, from, to),
+            Offsets::Ascii => None,
+            Offsets::Utf16 { units, .. } => Some(units.get_or_init(|| {
+                self.text
+                    .encode_utf16()
+                    .map(|u| if u == b'\n' as u16 { b' ' as u16 } else { u })
+                    .collect()
+            })),
+        };
+        let len = units.map_or(self.text.len(), Vec::len);
+        let size = CONTEXT_SIZE as usize;
+        let start = from.saturating_sub(size);
+        let end = (to + size).min(len);
+        let prefix = if from >= size { "..." } else { "" };
+        let postfix = if to + size <= len { "..." } else { "" };
+        let mut context = match units {
+            Some(units) => String::from_utf16_lossy(&units[start..end]),
+            None => self.text[start..end].replace('\n', " "),
+        };
+        context.insert_str(0, prefix);
+        context.push_str(postfix);
+        (context, prefix.len() + from - start, to - from)
+    }
+}
+
+/// LT `RuleMatchesAsJsonSerializer` (:230-264) emits the same trimmed
+/// endpoints in both arrays. The checked language has rate 1.0 throughout
+/// (`JLanguageTool.checkAnalyzedSentenceStream:2195`).
+fn sentence_ranges(
+    text: &ResponseText<'_>,
     result: &lt_core::CheckResult,
     checked: Lang,
-    utf8_offsets: bool,
-) -> Vec<Value> {
-    // `JLanguageTool.checkAnalyzedSentenceStream:2195`: one range per sentence,
-    // carrying the checked language at rate 1.0. The rates change only when a
-    // rule match carries `getNewLanguageMatches()` — LanguageTool premium's
-    // per-sentence language switching — which no open-source rule populates, so
-    // the initial value is the value. Our first cut ran the detector per
-    // sentence instead; that produced five fractional rates per sentence where
-    // Java produces one 1.0, and it cost a prediction per sentence on texts
-    // where the answer is definitionally the language already checked.
+) -> (Vec<Value>, Vec<Value>) {
     result
         .sentences
         .iter()
         .map(|sentence| {
-            let (from, to) = sentence_span(text, sentence.range, utf8_offsets);
-            json!({
+            // SentenceRange.getRangesFromSentences:58-62 excludes whitespace
+            // on both sides, including the separator in the engine's range.
+            let range = sentence.range;
+            let slice = &text.text[range.start..range.end];
+            let trimmed = slice.trim_start();
+            let start = range.end - trimmed.len();
+            let from = text.offset(start);
+            let to = text.offset(start + trimmed.trim_end().len());
+            let extended = json!({
                 "from": from,
                 "to": to,
-                "detectedLanguages": [
-                    {
-                        // LT uses the short code here
-                        // (`ExtendedSentenceRange`), not the long code.
-                        "language": checked.base_code(),
-                        "rate": 1.0,
-                    }
-                ],
-            })
+                "detectedLanguages": [{
+                    "language": checked.base_code(),
+                    "rate": 1.0,
+                }],
+            });
+            (json!([from, to]), extended)
         })
-        .collect()
-}
-
-/// A sentence's span in this surface's offset convention: UTF-16 code units on
-/// v2 (`lt::to_utf16_range`, as for every other v2 offset), UTF-8 bytes on v3.
-///
-/// Leading and trailing whitespace is trimmed, as LT does
-/// (`SentenceRange.getRangesFromSentences:58-62`): the engine's sentence spans
-/// include the whitespace that follows a sentence, and a range a client
-/// highlights should not end in it.
-fn sentence_span(text: &str, range: TextRange, utf8_offsets: bool) -> (usize, usize) {
-    let slice = &text[range.start..range.end];
-    let start = range.start + slice.len() - slice.trim_start().len();
-    let end = start + slice.trim().len();
-    if utf8_offsets {
-        (start, end)
-    } else {
-        (
-            lt::to_utf16_offset(text, start),
-            lt::to_utf16_offset(text, end),
-        )
-    }
+        .unzip()
 }
 
 /// `POST /v3/detect` — the native detection surface.
@@ -992,35 +1040,6 @@ impl DetectParams {
     }
 }
 
-/// LT `ContextTools.getContext`: a ±`CONTEXT_SIZE` UTF-16 code unit window
-/// around the match, `...` on each side that reaches the limit, newlines replaced by
-/// spaces, and the match position marked (here: reported as `offset`).
-fn context_window(text: &str, utf16_from: usize, utf16_to: usize) -> (String, usize, usize) {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let len = units.len() as i32;
-    let mut start = utf16_from as i32 - CONTEXT_SIZE;
-    let mut prefix = "...";
-    if start < 0 {
-        prefix = "";
-        start = 0;
-    }
-    let mut end = utf16_to as i32 + CONTEXT_SIZE;
-    let mut postfix = "...";
-    if end > len {
-        postfix = "";
-        end = len;
-    }
-    let context_units: Vec<u16> = units[start as usize..end as usize]
-        .iter()
-        .map(|&u| if u == b'\n' as u16 { b' ' as u16 } else { u })
-        .collect();
-    let mut context = String::from_utf16_lossy(&context_units);
-    context.insert_str(0, prefix);
-    context.push_str(postfix);
-    let offset = prefix.len() + (utf16_from - start as usize);
-    (context, offset, utf16_to - utf16_from)
-}
-
 /// Byte-offset variant of `context_window` (UTF-8 mode): ±`CONTEXT_SIZE`
 /// characters (code points) around the match.
 fn context_window_utf8(text: &str, from: usize, to: usize) -> (String, usize, usize) {
@@ -1059,24 +1078,10 @@ fn context_window_utf8(text: &str, from: usize, to: usize) -> (String, usize, us
     (context, prefix.len() + from - start, to - from)
 }
 
-fn match_to_json(
-    text: &str,
-    result: &lt_core::CheckResult,
-    m: &Match,
-    utf8_offsets: bool,
-) -> Value {
-    let ((from, to), (context, context_offset, context_length)) = if utf8_offsets {
-        (
-            (m.range.start, m.range.end),
-            context_window_utf8(text, m.range.start, m.range.end),
-        )
-    } else {
-        let (utf16_from, utf16_to) = lt::to_utf16_range(text, m.range);
-        (
-            (utf16_from, utf16_to),
-            context_window(text, utf16_from, utf16_to),
-        )
-    };
+fn match_to_json(text: &ResponseText<'_>, result: &lt_core::CheckResult, m: &Match) -> Value {
+    let from = text.offset(m.range.start);
+    let to = text.offset(m.range.end);
+    let (context, context_offset, context_length) = text.context_window(from, to);
     let sentence = result
         .sentences
         .iter()
@@ -1488,6 +1493,68 @@ mod tests {
     }
 
     #[test]
+    fn v2_offsets_match_prefix_counts_even_inside_scalars_and_past_the_end() {
+        let ascii = "a".repeat(ResponseText::BLOCK - 1);
+        // The first block boundary falls inside the emoji. Exercise the
+        // implicit first block, subsequent checkpoints and an exact end.
+        let mixed = format!("{ascii}😀{}", "Հայերեն, русский, é.\n".repeat(12));
+        for text in [ascii.as_str(), &mixed, &"😀".repeat(ResponseText::BLOCK)] {
+            let response = ResponseText::new(text, false);
+            for byte in (0..=text.len() + 1).rev() {
+                assert_eq!(
+                    response.offset(byte),
+                    lt::to_utf16_offset(text, byte),
+                    "byte {byte}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_clean_unicode_ranges_share_trimmed_offsets_without_context_storage() {
+        let phrase = "Привет 😀! ".repeat(10);
+        let text = format!("\t{phrase}\n");
+        let result = lt_core::CheckResult::new(
+            &text,
+            vec![lt_core::Sentence {
+                range: lt_core::TextRange::new(0, text.len()),
+                text: text.clone(),
+            }],
+            vec![],
+        );
+        let response = ResponseText::new(&text, false);
+        let (ranges, extended) = sentence_ranges(&response, &result, Lang::Ru);
+        let end = 1 + phrase.trim_end().encode_utf16().count();
+        assert_eq!(ranges, [json!([1, end])]);
+        assert_eq!(extended[0]["from"], 1);
+        assert_eq!(extended[0]["to"], end);
+        let Offsets::Utf16 { units, .. } = &response.offsets else {
+            panic!("expected UTF-16 offsets");
+        };
+        assert!(units.get().is_none());
+    }
+
+    #[test]
+    fn v2_windows_preserve_split_surrogates_and_normalize_newlines() {
+        // Both edges cut a surrogate pair. Java's window is measured in
+        // code units, so the dangling halves become replacement characters.
+        let side = "я".repeat(39);
+        let text = format!("😀{side}A\nB{side}😀");
+        let response = ResponseText::new(&text, false);
+        assert_eq!(
+            response.context_window(41, 44),
+            (format!("...�{side}A B{side}�..."), 43, 3)
+        );
+        assert_eq!(
+            response.context_window(0, 2),
+            (format!("😀{side}A..."), 0, 2)
+        );
+        let ascii = ResponseText::new("a\nb\r\nc", false);
+        assert!(matches!(ascii.offsets, Offsets::Ascii));
+        assert_eq!(ascii.context_window(2, 3), ("a b\r c".to_owned(), 2, 1));
+    }
+
+    #[test]
     fn v2_context_window_marks_full_sides_and_keeps_the_match_aligned() {
         let side = "a".repeat(40);
         for (before, after, expected, offset) in [
@@ -1500,7 +1567,7 @@ mod tests {
         ] {
             let text = format!("{}1nd{}", "a".repeat(before), "a".repeat(after));
             assert_eq!(
-                context_window(&text, before, before + 3),
+                ResponseText::new(&text, false).context_window(before, before + 3),
                 (expected, offset, 3)
             );
         }
