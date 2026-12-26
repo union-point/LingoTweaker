@@ -17,7 +17,8 @@ mod context;
 use context::Choices;
 use lt_data::PathExt as _;
 
-use std::collections::{HashMap, HashSet};
+use crate::wordutil::SpellingMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -81,7 +82,7 @@ pub struct SpellingRule {
     tagger: Arc<EnglishTagger>,
     /// `en/en-US-GB.txt` mapping of the *other* variant's spelling to this
     /// one (`isValidInOtherVariant`)
-    other_variant: HashMap<String, String>,
+    other_variant: SpellingMap,
     variant_name: &'static str,
     /// `MorfologikAmericanSpellerRule.getAdditionalTopSuggestions` extras
     american_extras: bool,
@@ -658,7 +659,7 @@ impl SpellingRule {
                 let suggestion = if word.chars().next().is_some_and(char::is_uppercase) {
                     morfologik::uppercase_first_char(variant)
                 } else {
-                    variant.clone()
+                    variant.to_owned()
                 };
                 rule_match.message = message;
                 rule_match.suggestions = vec![Suggestion {
@@ -1095,8 +1096,8 @@ fn cache_word_list(path: &Path) -> Vec<String> {
 
 /// Java `AbstractEnglishSpellerRule.loadWordlist`: `us;gb` pairs, keyed by
 /// `column` (lowercased) with the other column as value.
-fn load_variant_list(path: &Path, column: usize) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+fn load_variant_list(path: &Path, column: usize) -> SpellingMap {
+    let mut map = SpellingMap::default();
     let Ok(text) = lt_data::fs::read_to_string(path) else {
         return map;
     };
@@ -1109,7 +1110,7 @@ fn load_variant_list(path: &Path, column: usize) -> HashMap<String, String> {
         if parts.len() != 2 {
             continue;
         }
-        map.insert(parts[column].to_lowercase(), parts[1 - column].to_string());
+        map.insert(&parts[column].to_lowercase(), parts[1 - column]);
     }
     map
 }

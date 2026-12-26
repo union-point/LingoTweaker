@@ -5,7 +5,7 @@
 //! `EnglishRedundancyRule` (default off) and `SimpleReplaceProfanityRule`
 //! (`PROFANITY`, picky).
 
-use std::collections::HashMap;
+use lt_core::compact::StringTable;
 use std::path::{Path, PathBuf};
 
 use lt_core::{AnalyzedTokenReadings, Match, Result, Suggestion, TextRange};
@@ -84,7 +84,7 @@ impl TokenException {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SuggestionWithMessage {
     suggestion: String,
     message: Option<String>,
@@ -93,10 +93,10 @@ struct SuggestionWithMessage {
 pub struct SimpleReplaceRule {
     config: SimpleReplaceConfig,
     /// first char/word -> maximum token count of matching entries
-    start_space: HashMap<String, usize>,
-    start_no_space: HashMap<String, usize>,
-    full_space: HashMap<String, SuggestionWithMessage>,
-    full_no_space: HashMap<String, SuggestionWithMessage>,
+    start_space: StringTable<usize>,
+    start_no_space: StringTable<usize>,
+    full_space: StringTable<SuggestionWithMessage>,
+    full_no_space: StringTable<SuggestionWithMessage>,
 }
 
 /// Classic constructor for the default-on English instances. Order follows
@@ -340,10 +340,10 @@ impl SimpleReplaceRule {
     pub fn from_files(files: &[PathBuf], config: SimpleReplaceConfig) -> Result<Self> {
         let mut rule = Self {
             config,
-            start_space: HashMap::new(),
-            start_no_space: HashMap::new(),
-            full_space: HashMap::new(),
-            full_no_space: HashMap::new(),
+            start_space: StringTable::default(),
+            start_no_space: StringTable::default(),
+            full_space: StringTable::default(),
+            full_no_space: StringTable::default(),
         };
         for file in files {
             rule.load_file(file);
@@ -430,15 +430,19 @@ impl SimpleReplaceRule {
                         .next()
                         .map(|c| c.to_string())
                         .unwrap_or_default();
-                    let entry = self.start_no_space.entry(first_char).or_insert(0);
+                    let entry = self.start_no_space.get_or_insert(&first_char, 0);
                     *entry = (*entry).max(search_key.chars().count());
-                    self.full_no_space.insert(search_key, value);
+                    *self
+                        .full_no_space
+                        .get_or_insert(&search_key, SuggestionWithMessage::default()) = value;
                 } else {
                     let tokens: Vec<&str> = search_key.split(' ').collect();
-                    let first_token = tokens[0].to_string();
-                    let entry = self.start_space.entry(first_token).or_insert(0);
+                    let first_token = tokens[0];
+                    let entry = self.start_space.get_or_insert(first_token, 0);
                     *entry = (*entry).max(tokens.len());
-                    self.full_space.insert(search_key, value);
+                    *self
+                        .full_space
+                        .get_or_insert(&search_key, SuggestionWithMessage::default()) = value;
                 }
             }
         }
@@ -493,23 +497,23 @@ impl SimpleReplaceRule {
                         key.push(' ');
                     }
                     key.push_str(non_blank[end_index].surface());
-                    let original_str = key.clone();
+                    let original_str = key.as_str();
                     let number_of_spaces = original_str.matches(' ').count();
                     if number_of_spaces + 1 > max_token_len {
                         break;
                     }
                     if number_of_spaces > 0 {
                         let key_str = if self.config.case_sensitivity == CaseSensitivity::Ci {
-                            original_str.to_lowercase()
+                            std::borrow::Cow::Owned(original_str.to_lowercase())
                         } else {
-                            original_str.clone()
+                            std::borrow::Cow::Borrowed(original_str)
                         };
                         self.create_match(
                             &mut rule_matches,
                             self.full_space.get(&key_str),
                             start_index,
                             end_index,
-                            &original_str,
+                            original_str,
                             &non_blank,
                             sent_start,
                             sentence_offset,
@@ -524,7 +528,7 @@ impl SimpleReplaceRule {
                 .next()
                 .map(|c| c.to_string())
                 .unwrap_or_default();
-            if self.start_no_space.contains_key(&first_char) {
+            if self.start_no_space.contains(&first_char) {
                 let mut end_index = start_index;
                 let mut key = String::new();
                 while end_index < non_blank.len()
@@ -535,16 +539,16 @@ impl SimpleReplaceRule {
                     }
                     key.push_str(non_blank[end_index].surface());
                     let key_str = if self.config.case_sensitivity == CaseSensitivity::Ci {
-                        key.to_lowercase()
+                        std::borrow::Cow::Owned(key.to_lowercase())
                     } else {
-                        key.clone()
+                        std::borrow::Cow::Borrowed(key.as_str())
                     };
                     self.create_match(
                         &mut rule_matches,
                         self.full_no_space.get(&key_str),
                         start_index,
                         end_index,
-                        &key.clone(),
+                        &key,
                         &non_blank,
                         sent_start,
                         sentence_offset,

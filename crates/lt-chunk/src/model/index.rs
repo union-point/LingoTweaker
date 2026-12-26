@@ -10,10 +10,11 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+const CHUNKER_ENTRY: &str = "chunker.model";
 const MODELS: [(&str, &str); 3] = [
     ("en-token.bin", "token.model"),
     ("en-pos-maxent.bin", "pos.model"),
-    ("en-chunker.bin", "chunker.model"),
+    ("en-chunker.bin", CHUNKER_ENTRY),
 ];
 
 fn hash(key: &str) -> usize {
@@ -138,7 +139,11 @@ impl Index {
         let mut masks = vec![0; n * 4];
         file.rewind().ok()?;
         file.read_exact(&mut masks).ok()?;
-        let pages = (0..512)
+        // The chunker accounts for most bucket misses, while POS buckets
+        // are larger. Give it two thirds of the same 1,536 two-way sets.
+        // Keep each count a power of two for the mask in page().
+        let sets = if entry == CHUNKER_ENTRY { 1024 } else { 256 };
+        let pages = (0..sets)
             .map(|_| {
                 Mutex::new(std::array::from_fn(|_| Page {
                     number: usize::MAX,
@@ -209,7 +214,7 @@ impl Index {
     }
 
     fn page(&self, bucket: usize) -> Result<MutexGuard<'_, [Page; 2]>> {
-        let mut set = self.pages[bucket % self.pages.len()]
+        let mut set = self.pages[bucket & (self.pages.len() - 1)]
             .lock()
             .map_err(|_| CoreError::Data(format!("{}: page lock poisoned", self.entry)))?;
         if set[0].number == bucket {
@@ -445,13 +450,16 @@ mod tests {
         let manifest = build(&dir, &out).unwrap();
         let indexed = crate::EnglishChunker::load_with_index(&dir, &out, &manifest).unwrap();
         let ordinary = crate::EnglishChunker::load(&dir).unwrap();
+        let mut sets = 0;
         for (a, b) in [
             (&ordinary.token_model, &indexed.token_model),
             (&ordinary.pos_model, &indexed.pos_model),
             (&ordinary.chunk_model, &indexed.chunk_model),
         ] {
             assert_eq!(a.outcome_labels, b.outcome_labels);
-            assert!(b.index.is_some());
+            let index = b.index.as_ref().unwrap();
+            assert!(index.pages.len().is_power_of_two());
+            sets += index.pages.len();
             assert!(b.pred_id("missing🙂").unwrap().is_none());
             let mut x = vec![0.; a.num_outcomes()];
             let mut y = vec![0.; b.num_outcomes()];
@@ -475,6 +483,7 @@ mod tests {
                 assert_eq!(x, y);
             }
         }
+        assert_eq!(sets, 1536);
         #[cfg(unix)]
         {
             let model = &indexed.pos_model;

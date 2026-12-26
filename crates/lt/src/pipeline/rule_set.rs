@@ -6,6 +6,8 @@ use lt_core::compact::StringTable;
 use std::borrow::Cow;
 #[cfg(indexed_grammar)]
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+#[cfg(indexed_grammar)]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 // Reuse programs which actually recur. A one-off match should not pin
@@ -56,14 +58,21 @@ pub struct RuleSet {
     slots: Vec<Slot>,
     index: Index,
     #[cfg(indexed_grammar)]
-    retained: AtomicUsize,
+    cache: [Mutex<Vec<CachedRule>>; 16],
     #[cfg(indexed_grammar)]
     groups: AtomicUsize,
 }
 
+#[cfg(indexed_grammar)]
+struct CachedRule {
+    slot: usize,
+    hits: u8,
+    rule: Arc<CompiledRule>,
+}
+
 struct Slot {
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     minimum: usize,
     active_at_default_level: bool,
     rule: OnceLock<Arc<CompiledRule>>,
@@ -74,7 +83,7 @@ struct Slot {
     #[cfg(indexed_grammar)]
     anti: Option<Arc<Exceptions>>,
     #[cfg(indexed_grammar)]
-    admission: Admission,
+    hits: AtomicU8,
 }
 
 #[derive(Default)]
@@ -129,25 +138,30 @@ impl From<Vec<Arc<CompiledRule>>> for RuleSet {
 impl std::ops::Deref for RuleSet {
     type Target = [Arc<CompiledRule>];
     fn deref(&self) -> &Self::Target {
-        self.all
-            .get_or_init(|| self.slots.iter().map(|slot| slot.get().clone()).collect())
+        self.all.get_or_init(|| {
+            self.slots
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| slot.get(self, i).clone())
+                .collect()
+        })
     }
 }
 
 impl Slot {
-    fn get(&self) -> &Arc<CompiledRule> {
+    fn get(&self, _set: &RuleSet, _index: usize) -> &Arc<CompiledRule> {
         #[cfg(indexed_grammar)]
-        return self.rule.get_or_init(|| self.compile());
+        return self.rule.get_or_init(|| _set.cached_rule(_index));
         #[cfg(not(indexed_grammar))]
         self.rule.get().unwrap()
     }
 
-    fn candidate<'a>(&'a self, _set: &RuleSet) -> Cow<'a, Arc<CompiledRule>> {
+    fn candidate<'a>(&'a self, set: &RuleSet, index: usize) -> Cow<'a, Arc<CompiledRule>> {
         #[cfg(indexed_grammar)]
-        if self.rule.get().is_none() && !self.admission.admit(&_set.retained, 160) {
-            return Cow::Owned(self.compile());
+        if self.rule.get().is_none() {
+            return Cow::Owned(set.cached_rule(index));
         }
-        Cow::Borrowed(self.get())
+        Cow::Borrowed(self.get(set, index))
     }
 
     #[cfg(indexed_grammar)]
@@ -192,6 +206,47 @@ impl Slot {
 }
 
 impl RuleSet {
+    // Retain at most 160 deferred rules. Only the third and later selections
+    // compete for space. Age the least-used resident on a rejected miss so
+    // late arrivals can displace an early burst of popular rules.
+    #[cfg(indexed_grammar)]
+    fn cached_rule(&self, index: usize) -> Arc<CompiledRule> {
+        let slot = &self.slots[index];
+        let previous = slot
+            .hits
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
+            .unwrap_or(u8::MAX);
+        if previous < 2 {
+            return slot.compile();
+        }
+        let hits = previous.saturating_add(1);
+        let mut cache = self.cache[index % self.cache.len()].lock().unwrap();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.slot == index) {
+            entry.hits = entry.hits.saturating_add(1);
+            return entry.rule.clone();
+        }
+        if cache.len() == 10 {
+            let (i, victim) = cache
+                .iter_mut()
+                .enumerate()
+                .min_by_key(|(_, e)| e.hits)
+                .unwrap();
+            if hits <= victim.hits {
+                victim.hits -= 1;
+                drop(cache);
+                return slot.compile();
+            }
+            cache.swap_remove(i);
+        }
+        let rule = slot.compile();
+        cache.push(CachedRule {
+            slot: index,
+            hits,
+            rule: rule.clone(),
+        });
+        rule
+    }
+
     pub(super) fn exceptions<'a>(
         &self,
         patterns: &'a Antipatterns,
@@ -213,14 +268,14 @@ impl RuleSet {
     }
 
     pub(super) fn push(&mut self, rule: Arc<CompiledRule>) {
-        let start = self.index.hints as usize;
+        let start = self.index.hints;
         for h in &rule.hints {
             self.index.add(h.inflected, &h.values_lower);
         }
         self.raw_pos |= rule.raw_pos;
         self.slots.push(Slot {
             start,
-            end: self.index.hints as usize,
+            end: self.index.hints,
             minimum: rule.min_token_count,
             active_at_default_level: rule.active_at_default_level,
             rule: OnceLock::from(rule),
@@ -231,7 +286,7 @@ impl RuleSet {
             #[cfg(indexed_grammar)]
             anti: None,
             #[cfg(indexed_grammar)]
-            admission: Admission::default(),
+            hits: AtomicU8::new(0),
         });
     }
 
@@ -251,12 +306,15 @@ impl RuleSet {
         direct.iter().map(Cow::Borrowed).chain(
             self.slots
                 .iter()
-                .filter(move |slot| {
+                .enumerate()
+                .filter(move |(_, slot)| {
                     (!default_level || slot.active_at_default_level)
                         && n >= slot.minimum
-                        && hits[slot.start..slot.end].iter().all(|&v| v)
+                        && hits[slot.start as usize..slot.end as usize]
+                            .iter()
+                            .all(|&v| v)
                 })
-                .map(|s| s.candidate(self)),
+                .map(|(i, s)| s.candidate(self, i)),
         )
     }
 }
@@ -314,13 +372,13 @@ struct BinaryRule {
 #[cfg(indexed_grammar)]
 struct TokenPool {
     tokens: Vec<TokenEntry>,
+    shared: Vec<OnceLock<Arc<pm::CompiledToken>>>,
 }
 
 #[cfg(indexed_grammar)]
 struct TokenEntry {
     source: &'static [u8],
-    shared: bool,
-    compiled: OnceLock<Arc<pm::CompiledToken>>,
+    shared_index: usize,
 }
 
 #[cfg(indexed_grammar)]
@@ -338,6 +396,7 @@ fn record(input: &mut &'static [u8]) -> &'static [u8] {
 impl TokenPool {
     fn new(mut input: &'static [u8]) -> Self {
         let counts = record(&mut input);
+        let mut shared = Vec::new();
         let tokens = counts
             .as_chunks::<4>()
             .0
@@ -346,11 +405,16 @@ impl TokenPool {
                 source: record(&mut input),
                 // A token used by many sequences is worth keeping even
                 // when none of those rules recur on its own.
-                shared: u32::from_le_bytes(*count) >= 4,
-                compiled: OnceLock::new(),
+                // Allocate cache cells only for those shared tokens.
+                shared_index: if u32::from_le_bytes(*count) >= 4 {
+                    shared.push(OnceLock::new());
+                    shared.len() - 1
+                } else {
+                    usize::MAX
+                },
             })
             .collect();
-        Self { tokens }
+        Self { tokens, shared }
     }
 
     fn patterns(&self, mut data: &'static [u8], skip_immunized: bool) -> Vec<pm::CompiledPattern> {
@@ -367,8 +431,8 @@ impl TokenPool {
                                 .expect("validated token"),
                         )
                     };
-                    if token.shared {
-                        token.compiled.get_or_init(build).clone()
+                    if let Some(cell) = self.shared.get(token.shared_index) {
+                        cell.get_or_init(build).clone()
                     } else {
                         build()
                     }
@@ -461,6 +525,7 @@ pub(super) fn load_index(
         .ok()?;
     let (mut grammar, entries): (super::Grammar, Vec<Entry>) = serde_json::from_slice(&buf).ok()?;
     grammar.rules_loaded = entries.len();
+    rules.slots.reserve_exact(entries.len());
     let pool = Arc::new(TokenPool::new(tokens));
     let mut groups = std::collections::HashMap::new();
     for (a, b, info, group) in entries {
@@ -479,14 +544,14 @@ pub(super) fn load_index(
         });
         let source = &data[a..b];
         if let Some((minimum, raw_pos, active_at_default_level, hints, offset)) = info {
-            let start = rules.index.hints as usize;
+            let start = rules.index.hints;
             for hint in &hints {
                 rules.index.add(hint.inflected, &hint.values_lower);
             }
             rules.raw_pos |= raw_pos;
             rules.slots.push(Slot {
                 start,
-                end: rules.index.hints as usize,
+                end: rules.index.hints,
                 minimum,
                 source: &data[offset..b],
                 binary: Some(Box::new(BinaryRule {
@@ -494,7 +559,7 @@ pub(super) fn load_index(
                     program: &data[a..offset],
                 })),
                 anti,
-                admission: Admission::default(),
+                hits: AtomicU8::new(0),
                 active_at_default_level,
                 rule: OnceLock::new(),
             });
@@ -542,6 +607,30 @@ mod tests {
             assert!(!cold.admit(&used, 1));
         }
         assert_eq!(used.load(Relaxed), 1);
+    }
+
+    #[cfg(indexed_grammar)]
+    #[test]
+    fn hot_late_rule_replaces_cold_rule_without_invalidating_readers() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/en/rules/grammar.xml");
+        let mut set = RuleSet::default();
+        load_index(&path, &mut set, |_, _| {}).unwrap();
+        let stride = set.cache.len();
+        for i in 0..10 {
+            for _ in 0..3 {
+                set.cached_rule(i * stride);
+            }
+        }
+        let first = set.cached_rule(0);
+        let late = 10 * stride;
+        for _ in 0..5 {
+            set.cached_rule(late);
+        }
+        let cache = set.cache[0].lock().unwrap();
+        assert_eq!(cache.len(), 10);
+        assert!(cache.iter().any(|entry| entry.slot == late));
+        assert!(cache.iter().any(|entry| Arc::ptr_eq(&entry.rule, &first)));
     }
 
     #[test]

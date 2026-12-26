@@ -10,7 +10,7 @@
 
 use super::correction::{Budget, Candidate};
 use crate::correction::LexicalCache;
-use std::collections::HashSet;
+use lt_core::compact::StringTable;
 use std::path::Path;
 
 use lt_core::{AnalyzedTokenReadings, Match, Result};
@@ -32,7 +32,7 @@ const RU_YO_NO_SUGGEST: &[&str] = &["блоггер", "елка", "дрочим"
 
 pub struct RussianSpellingRule {
     pub(crate) base: MorfologikSpellingRule,
-    pub(super) common: HashSet<String>,
+    pub(super) common: StringTable<()>,
     // Each search tier has its own key. Keep a full typo-heavy replay
     // warm without increasing the bound on stored alternatives.
     pub(super) cache: LexicalCache<(String, u8), [Candidate], 1024>,
@@ -61,11 +61,12 @@ pub fn load(data_dir: &Path) -> Result<RussianSpellingRule> {
         },
     )?;
     base.defer_suggestions = true;
-    let common = lt_data::fs::read_to_string(data_dir.join("ru/words/common_words.txt"))
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_lowercase)
-        .collect();
+    let mut common = StringTable::default();
+    if let Ok(text) = lt_data::fs::read_to_string(data_dir.join("ru/words/common_words.txt")) {
+        for word in text.lines() {
+            common.intern(&word.to_lowercase(), ());
+        }
+    }
     Ok(RussianSpellingRule {
         base,
         common,

@@ -10637,7 +10637,12 @@ impl Pipeline {
             );
         }
 
-        matches.sort_by_key(|m| (m.range.start, m.rule_id.clone()));
+        matches.sort_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
         Ok(CheckResult::new(text, sentences, matches))
     }
 
@@ -10928,8 +10933,14 @@ impl Pipeline {
         disabled_categories: &HashSet<&str>,
         enabled_categories: &HashSet<&str>,
     ) -> Result<SentenceChecks> {
+        let active = ACTIVE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _guard = ActiveCheck;
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .div_ceil(active)
+            .min(PARALLEL_MAX_THREADS);
         let analyses: Vec<(lt_core::AnalyzedSentence, usize)> =
-            map_sentences(spans.len(), |span_index| {
+            map_sentences(spans.len(), threads, |span_index| {
                 let (start, end) = spans[span_index];
                 self.analyze_pipeline_sentence(text, start, end, span_index + 1 == spans.len())
             })
@@ -10951,7 +10962,7 @@ impl Pipeline {
             next_token_offset += view_len.saturating_sub(1);
         }
         let per_sentence: Vec<(Vec<Match>, Vec<RepeatingMatch>)> =
-            map_sentences(spans.len(), |sentence_index| {
+            map_sentences(spans.len(), threads, |sentence_index| {
                 let (start, end) = spans[sentence_index];
                 self.check_analyzed_sentence(
                     &analyses[sentence_index].0,
@@ -16222,18 +16233,22 @@ const PARALLEL_MIN_SENTENCES: usize = 16;
 /// parallel (`lt-cli check --lines --jobs N`).
 const PARALLEL_MAX_THREADS: usize = 8;
 
+// Share available CPUs between concurrent long checks. Recompute the share
+// on entry so one request cannot reserve all the workers for its lifetime.
+static ACTIVE_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveCheck;
+
+impl Drop for ActiveCheck {
+    fn drop(&mut self) {
+        ACTIVE_CHECKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Map `0..n` to results in parallel chunks for long inputs, preserving the
 /// index order (`f` must be deterministic; the pipeline's post-filters see
 /// the same sequence as the sequential loop).
-fn map_sentences<R: Send>(n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    if n < PARALLEL_MIN_SENTENCES {
-        return (0..n).map(&f).collect();
-    }
-    let threads = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .min(PARALLEL_MAX_THREADS)
-        .min(n);
+fn map_sentences<R: Send>(n: usize, threads: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
     if threads <= 1 {
         return (0..n).map(&f).collect();
     }

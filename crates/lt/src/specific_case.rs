@@ -4,7 +4,7 @@
 //! (`GreekSpecificCaseRule`, `EL_SPECIFIC_CASE`) are the same algorithm with
 //! different strings and phrase files.
 
-use std::collections::HashMap;
+use crate::wordutil::SpellingMap;
 use std::path::Path;
 
 use lt_core::{AnalyzedTokenReadings, Match, Suggestion, TextRange};
@@ -25,7 +25,7 @@ pub struct SpecificCaseConfig {
 pub struct SpecificCaseRule {
     config: SpecificCaseConfig,
     /// lowercase phrase -> properly spelled phrase
-    phrases: HashMap<String, String>,
+    phrases: SpellingMap,
     max_len: usize,
 }
 
@@ -54,7 +54,7 @@ impl SpecificCaseRule {
 
     /// `AbstractSpecificCaseRule` over `config.phrases_path`.
     pub fn from_data_with(data_dir: &Path, config: SpecificCaseConfig) -> Self {
-        let mut phrases = HashMap::new();
+        let mut phrases = SpellingMap::default();
         let mut max_len = 0usize;
         let path = data_dir.join(config.phrases_path);
         if let Ok(text) = lt_data::fs::read_to_string(path) {
@@ -62,12 +62,12 @@ impl SpecificCaseRule {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let phrase = line.trim().to_string();
+                let phrase = line.trim();
                 if phrase.is_empty() {
                     continue;
                 }
                 max_len = max_len.max(phrase.split(' ').count());
-                phrases.insert(phrase.to_lowercase(), phrase);
+                phrases.insert(&phrase.to_lowercase(), phrase);
             }
         }
         Self {
@@ -88,18 +88,19 @@ impl SpecificCaseRule {
             .iter()
             .filter(|t| !t.is_whitespace || t.is_sentence_start || t.is_sentence_end)
             .collect();
+        let mut phrase = String::new();
         for i in 0..non_blank.len() {
-            let mut collected: Vec<String> = Vec::new();
-            let mut j = 0usize;
-            while collected.len() < self.max_len && i + j < non_blank.len() {
-                collected.push(non_blank[i + j].surface().to_string());
-                j += 1;
-                let phrase = collected.join(" ");
+            phrase.clear();
+            for (j, token) in non_blank[i..].iter().take(self.max_len).enumerate() {
+                if j != 0 {
+                    phrase.push(' ');
+                }
+                phrase.push_str(token.surface());
                 let lower = phrase.to_lowercase();
                 let Some(proper_spelling) = self.phrases.get(&lower) else {
                     continue;
                 };
-                if lt_spell::morfologik::is_all_uppercase(&phrase) || phrase == *proper_spelling {
+                if lt_spell::morfologik::is_all_uppercase(&phrase) || phrase == proper_spelling {
                     continue;
                 }
                 if i > 0
@@ -115,7 +116,7 @@ impl SpecificCaseRule {
                     self.config.other_capitalization_message
                 };
                 let start = sentence_offset + non_blank[i].start_pos;
-                let end = sentence_offset + non_blank[i + j - 1].end_pos();
+                let end = sentence_offset + token.end_pos();
                 matches.push(
                     Match::new(
                         self.config.rule_id,
@@ -124,7 +125,7 @@ impl SpecificCaseRule {
                         Some(self.config.short_message.to_string()),
                         TextRange::new(start, end),
                         vec![Suggestion {
-                            value: proper_spelling.clone(),
+                            value: proper_spelling.to_owned(),
                             short_description: None,
                         }],
                         self.config.category_id,

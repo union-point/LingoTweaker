@@ -2,7 +2,7 @@
 //! before a word should be "a" or "an". Exception word lists come from
 //! `/en/det_a.txt` and `/en/det_an.txt` (`AvsAnData`).
 
-use std::collections::HashSet;
+use lt_core::compact::StringTable;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -35,8 +35,8 @@ enum Determiner {
 }
 
 pub struct AvsAnRule {
-    requires_a: HashSet<String>,
-    requires_an: HashSet<String>,
+    requires_a: StringTable<()>,
+    requires_an: StringTable<()>,
 }
 
 impl AvsAnRule {
@@ -268,8 +268,8 @@ fn uppercase_first(s: &str) -> String {
 
 /// `AvsAnData.loadWords`: trim, `#` comments, `*`-prefixed entries keep
 /// their case, everything else is lower-cased.
-fn load_words(path: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
+fn load_words(path: &Path) -> StringTable<()> {
+    let mut set = StringTable::default();
     let Ok(text) = lt_data::fs::read_to_string(path) else {
         return set;
     };
@@ -279,9 +279,9 @@ fn load_words(path: &Path) -> HashSet<String> {
             continue;
         }
         if let Some(rest) = line.strip_prefix('*') {
-            set.insert(rest.to_string());
+            set.intern(rest, ());
         } else {
-            set.insert(line.to_lowercase());
+            set.intern(&line.to_lowercase(), ());
         }
     }
     set

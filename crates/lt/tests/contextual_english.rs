@@ -143,3 +143,37 @@ fn english_context_respects_variant_and_rule_ownership() {
         }
     }
 }
+
+#[test]
+fn repetition_distance_crosses_sentence_worker_boundaries() {
+    let Ok(data) = DataDir::discover() else {
+        return;
+    };
+    let engine = Engine::builder(Lang::En)
+        .unwrap()
+        .data_dir(data)
+        .build()
+        .unwrap();
+    let options = EngineOptions {
+        enabled_only: true,
+        enabled_rules: vec!["REP_THANK_YOU_FOR".into()],
+        ..Default::default()
+    };
+
+    // The two occurrences straddle the middle of a 32-sentence document.
+    // Moving the first to the start puts the second beyond 60 tokens.
+    for (first, expected) in [(15, true), (0, false)] {
+        let mut parts = vec!["The book is on the table."; 32];
+        parts[first] = "Thank you for the gift.";
+        parts[16] = "Thank you for the letter.";
+        let text = parts.join(" ");
+        let result = engine.check_with_options(&text, &options).unwrap();
+        assert_eq!(result.sentences.len(), parts.len());
+        assert_eq!(result.matches.len(), usize::from(expected));
+        if expected {
+            let m = &result.matches[0];
+            assert_eq!(m.rule_id, "REP_THANK_YOU_FOR");
+            assert_eq!(m.range.start, text.rfind("Thank you").unwrap());
+        }
+    }
+}

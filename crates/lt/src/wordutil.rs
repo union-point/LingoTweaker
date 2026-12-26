@@ -115,3 +115,38 @@ pub(crate) fn suggestion_tags(message: &str) -> Vec<String> {
     }
     out
 }
+
+/// Read-only spelling lists after loading. Both sides share storage, but
+/// a spelling appearing only as a replacement is not a lookup key.
+#[derive(Default)]
+pub(crate) struct SpellingMap(lt_core::compact::StringTable<Option<u32>>);
+
+impl SpellingMap {
+    pub(crate) fn insert(&mut self, key: &str, spelling: &str) {
+        let id = self.0.intern(spelling, None);
+        *self.0.get_or_insert(key, None) = Some(id);
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+        let id = (*self.0.get(key)?)?;
+        Some(self.0.key(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpellingMap;
+
+    #[test]
+    fn spellings_can_also_be_keys_and_last_definition_wins() {
+        let mut map = SpellingMap::default();
+        map.insert("colour", "color");
+        assert_eq!(map.get("color"), None);
+        map.insert("color", "colour");
+        map.insert("colour", "Colour");
+        map.insert("same", "same");
+        assert_eq!(map.get("color"), Some("colour"));
+        assert_eq!(map.get("colour"), Some("Colour"));
+        assert_eq!(map.get("same"), Some("same"));
+    }
+}

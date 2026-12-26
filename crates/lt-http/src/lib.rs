@@ -734,11 +734,7 @@ async fn check_impl(
     };
 
     let response_text = ResponseText::new(&text, utf8_offsets);
-    let matches: Vec<Value> = result
-        .matches
-        .iter()
-        .map(|m| match_to_json(&response_text, &result, m))
-        .collect();
+    let matches = matches_to_json(&response_text, &result);
 
     let (ranges, extended) = sentence_ranges(&response_text, &result, lang);
     let name = lang.info().name;
@@ -1080,16 +1076,33 @@ fn context_window_utf8(text: &str, from: usize, to: usize) -> (String, usize, us
     (context, prefix.len() + from - start, to - from)
 }
 
-fn match_to_json(text: &ResponseText<'_>, result: &lt_core::CheckResult, m: &Match) -> Value {
+fn matches_to_json(text: &ResponseText<'_>, result: &lt_core::CheckResult) -> Vec<Value> {
+    // The engine sorts matches by byte start. Walk the disjoint sentence
+    // spans once, keeping the current span for further matches in it.
+    let mut sentences = result.sentences.as_slice();
+    result
+        .matches
+        .iter()
+        .map(|m| {
+            while sentences
+                .first()
+                .is_some_and(|s| s.range.end <= m.range.start)
+            {
+                sentences = &sentences[1..];
+            }
+            let sentence = sentences
+                .first()
+                .filter(|s| s.range.contains(m.range.start))
+                .map(|s| s.text.trim());
+            match_to_json(text, sentence, m)
+        })
+        .collect()
+}
+
+fn match_to_json(text: &ResponseText<'_>, sentence: Option<&str>, m: &Match) -> Value {
     let from = text.offset(m.range.start);
     let to = text.offset(m.range.end);
     let (context, context_offset, context_length) = text.context_window(from, to);
-    let sentence = result
-        .sentences
-        .iter()
-        .find(|s| s.range.contains(m.range.start))
-        .map(|s| s.text.trim());
-
     let mut match_json = json!({
         "message": m.message,
         "offset": from,
@@ -1481,9 +1494,47 @@ mod tests {
     }
 
     #[test]
+    fn sentence_lookup_uses_byte_starts_and_handles_gaps_and_ties() {
+        use lt_core::{CheckResult, Sentence, TextRange};
+        let text = "🙂 A. B. C.";
+        let sentences = [(0, 8), (8, 10), (11, 13)].map(|(start, end)| Sentence {
+            range: TextRange::new(start, end),
+            text: text[start..end].into(),
+        });
+        let matches = [0, 5, 5, 8, 10, 11, 13].map(|at| {
+            Match::new(
+                "TEST",
+                None,
+                "Test",
+                None,
+                TextRange::new(at, at),
+                vec![],
+                "TEST",
+                "Test",
+            )
+        });
+        let result = CheckResult::new(text, sentences.into(), matches.into());
+        for utf8 in [false, true] {
+            let values = matches_to_json(&ResponseText::new(text, utf8), &result);
+            let expected = [
+                Some("🙂 A."),
+                Some("🙂 A."),
+                Some("🙂 A."),
+                Some("B."),
+                None,
+                Some("C."),
+                None,
+            ];
+            assert_eq!(values.len(), expected.len());
+            for (value, sentence) in values.iter().zip(expected) {
+                assert_eq!(value.get("sentence").map(|v| v.as_str().unwrap()), sentence);
+            }
+        }
+    }
+
+    #[test]
     fn replacements_keep_order_and_optional_descriptions() {
         let text = "A typo.";
-        let result = lt_core::CheckResult::new(text, vec![], vec![]);
         let mut m = Match::new(
             "TEST",
             None,
@@ -1504,14 +1555,14 @@ mod tests {
             "Typos",
         );
         let response = ResponseText::new(text, false);
-        let value = match_to_json(&response, &result, &m);
+        let value = match_to_json(&response, None, &m);
         assert_eq!(
             value["replacements"],
             json!([{"value":"word", "shortDescription":"first choice"}, {"value":"phrase"}])
         );
         m.suggestions.clear();
         assert_eq!(
-            match_to_json(&response, &result, &m)["replacements"],
+            match_to_json(&response, None, &m)["replacements"],
             json!([])
         );
     }
