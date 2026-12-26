@@ -744,7 +744,7 @@ async fn check_impl(
     let name = lang.info().name;
     let detected_json = detected_language_json(&long_code, lang, outcome.as_ref());
 
-    let response = json!({
+    let mut response = json!({
         "software": {
             "name": SOFTWARE_NAME,
             "version": state.version,
@@ -759,12 +759,14 @@ async fn check_impl(
         "language": {
             "name": name,
             "code": long_code,
-            "detectedLanguage": detected_json,
         },
-        "matches": matches,
-        "sentenceRanges": ranges,
-        "extendedSentenceRanges": extended,
     });
+    // Move the finished values into the response. Passing them through
+    // json! would serialize them into a second tree before writing the body.
+    response["language"]["detectedLanguage"] = detected_json;
+    response["matches"] = Value::Array(matches);
+    response["sentenceRanges"] = Value::Array(ranges);
+    response["extendedSentenceRanges"] = Value::Array(extended);
     (StatusCode::OK, Json(response)).into_response()
 }
 
@@ -1086,25 +1088,13 @@ fn match_to_json(text: &ResponseText<'_>, result: &lt_core::CheckResult, m: &Mat
         .sentences
         .iter()
         .find(|s| s.range.contains(m.range.start))
-        .map(|s| s.text.trim().to_string());
+        .map(|s| s.text.trim());
 
     let mut match_json = json!({
         "message": m.message,
-        "replacements": m
-            .suggestions
-            .iter()
-            .map(|s| {
-                let mut r = json!({ "value": s.value });
-                if let Some(sd) = &s.short_description {
-                    r["shortDescription"] = json!(sd);
-                }
-                r
-            })
-            .collect::<Vec<Value>>(),
         "offset": from,
         "length": to - from,
         "context": {
-            "text": context,
             "offset": context_offset,
             "length": context_length,
         },
@@ -1122,6 +1112,19 @@ fn match_to_json(text: &ResponseText<'_>, result: &lt_core::CheckResult, m: &Mat
             m.context_for_sure_match == -1 || m.context_for_sure_match > 3,
         "contextForSureMatch": m.context_for_sure_match,
     });
+    match_json["context"]["text"] = Value::String(context);
+    match_json["replacements"] = Value::Array(
+        m.suggestions
+            .iter()
+            .map(|s| {
+                let mut r = json!({ "value": s.value });
+                if let Some(sd) = &s.short_description {
+                    r["shortDescription"] = json!(sd);
+                }
+                r
+            })
+            .collect(),
+    );
     if let Some(sub_id) = &m.sub_id {
         match_json["rule"]["subId"] = json!(sub_id);
     }
@@ -1445,6 +1448,72 @@ mod tests {
                 "expected a spelling rule on 'testt', got {ids:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clean_checks_keep_empty_matches_and_both_sentence_arrays() {
+        let app = router(state());
+        for path in ["/v2/check", "/v3/check"] {
+            let (status, value) = send(
+                app.clone(),
+                "POST",
+                path,
+                "text=The+book+is+on+the+table.+It+is+red.&language=en-US",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(value["matches"], json!([]));
+            assert_eq!(value["sentenceRanges"], json!([[0, 25], [26, 36]]));
+            let extended = value["extendedSentenceRanges"].as_array().unwrap();
+            assert_eq!(extended.len(), 2);
+            for (entry, range) in extended
+                .iter()
+                .zip(value["sentenceRanges"].as_array().unwrap())
+            {
+                assert_eq!(entry["from"], range[0]);
+                assert_eq!(entry["to"], range[1]);
+                assert_eq!(
+                    entry["detectedLanguages"],
+                    json!([{"language":"en","rate":1.0}])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replacements_keep_order_and_optional_descriptions() {
+        let text = "A typo.";
+        let result = lt_core::CheckResult::new(text, vec![], vec![]);
+        let mut m = Match::new(
+            "TEST",
+            None,
+            "Choose a replacement",
+            None,
+            lt_core::TextRange::new(2, 6),
+            vec![
+                lt_core::Suggestion {
+                    value: "word".into(),
+                    short_description: Some("first choice".into()),
+                },
+                lt_core::Suggestion {
+                    value: "phrase".into(),
+                    short_description: None,
+                },
+            ],
+            "TYPOS",
+            "Typos",
+        );
+        let response = ResponseText::new(text, false);
+        let value = match_to_json(&response, &result, &m);
+        assert_eq!(
+            value["replacements"],
+            json!([{"value":"word", "shortDescription":"first choice"}, {"value":"phrase"}])
+        );
+        m.suggestions.clear();
+        assert_eq!(
+            match_to_json(&response, &result, &m)["replacements"],
+            json!([])
+        );
     }
 
     #[tokio::test]
